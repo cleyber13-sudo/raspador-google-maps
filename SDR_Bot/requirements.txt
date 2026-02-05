@@ -1,0 +1,8 @@
+selenium
+pandas
+openpyxl
+webdriver-manager
+flask
+flask-cors
+google-generativeai
+python-dotenv

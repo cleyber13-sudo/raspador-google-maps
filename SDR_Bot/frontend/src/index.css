@@ -1,0 +1,80 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-background text-white antialiased overflow-x-hidden m-0 font-sans;
+}
+
+@layer components {
+  .tech-border {
+    @apply border border-accent/20 relative;
+  }
+
+  .hud-corner {
+    @apply absolute w-1.5 h-1.5 border-accent pointer-events-none;
+  }
+
+  .hud-tl {
+    @apply hud-corner top-[-1px] left-[-1px] border-t border-l;
+  }
+
+  .hud-tr {
+    @apply hud-corner top-[-1px] right-[-1px] border-t border-r;
+  }
+
+  .hud-bl {
+    @apply hud-corner bottom-[-1px] left-[-1px] border-b border-l;
+  }
+
+  .hud-br {
+    @apply hud-corner bottom-[-1px] right-[-1px] border-b border-r;
+  }
+
+  .tech-glow {
+    box-shadow: 0 0 15px rgba(193, 255, 0, 0.1);
+  }
+
+  .tech-glow-hover:hover {
+    box-shadow: 0 0 20px rgba(193, 255, 0, 0.25);
+    @apply border-accent/40;
+  }
+
+  .scan-line {
+    @apply fixed top-0 left-0 w-full h-[2px] bg-accent/5 pointer-events-none z-50;
+    animation: scan-line 6s linear infinite;
+    box-shadow: 0 0 8px rgba(193, 255, 0, 0.05);
+  }
+
+  .mono-telemetry {
+    font-family: 'JetBrains Mono', 'Fira Code', 'Courier New', monospace;
+    @apply tracking-tighter;
+  }
+}
+
+@keyframes scan-line {
+  0% {
+    transform: translateY(-100vh);
+  }
+
+  100% {
+    transform: translateY(100vh);
+  }
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 4px;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-background;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply bg-accent/20 hover:bg-accent/40 rounded-full transition-colors;
+}
