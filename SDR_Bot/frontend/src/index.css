@@ -3,78 +3,75 @@
 @tailwind utilities;
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 }
 
 body {
-  @apply bg-background text-white antialiased overflow-x-hidden m-0 font-sans;
+  @apply bg-background text-slate-900 antialiased overflow-x-hidden m-0 font-sans;
+  background-image: none;
+  /* Removendo gradiente de fundo para foco total no contraste Clean */
 }
 
 @layer components {
-  .tech-border {
-    @apply border border-accent/20 relative;
+  .card-base {
+    @apply bg-surface border border-slate-200/60 shadow-saas rounded-2xl p-6 transition-all duration-300 hover:shadow-lg hover:border-accent/10;
   }
 
-  .hud-corner {
-    @apply absolute w-1.5 h-1.5 border-accent pointer-events-none;
+  .glass-header {
+    @apply sticky top-0 bg-white/80 backdrop-blur-md border-b border-slate-100 z-40 px-8 py-4;
   }
 
-  .hud-tl {
-    @apply hud-corner top-[-1px] left-[-1px] border-t border-l;
+  .data-table {
+    @apply w-full text-left border-separate border-spacing-y-2;
   }
 
-  .hud-tr {
-    @apply hud-corner top-[-1px] right-[-1px] border-t border-r;
+  .data-table th {
+    @apply px-6 py-4 text-[11px] font-black uppercase tracking-[0.15em] text-slate-400 border-b border-slate-50 bg-slate-50/50 first:rounded-l-xl last:rounded-r-xl;
   }
 
-  .hud-bl {
-    @apply hud-corner bottom-[-1px] left-[-1px] border-b border-l;
+  .data-table tr {
+    @apply bg-white hover:bg-slate-50/80 transition-all cursor-default shadow-sm border border-slate-100 rounded-xl relative;
   }
 
-  .hud-br {
-    @apply hud-corner bottom-[-1px] right-[-1px] border-b border-r;
+  .data-table td {
+    @apply px-6 py-5 first:rounded-l-xl last:rounded-r-xl border-y border-slate-100 first:border-l last:border-r text-sm text-slate-700 font-medium;
   }
 
-  .tech-glow {
-    box-shadow: 0 0 15px rgba(193, 255, 0, 0.1);
+  .stat-card {
+    @apply bg-white border border-slate-100 p-6 rounded-2xl relative overflow-hidden shadow-saas hover:shadow-lg transition-all duration-500;
   }
 
-  .tech-glow-hover:hover {
-    box-shadow: 0 0 20px rgba(193, 255, 0, 0.25);
-    @apply border-accent/40;
+  .sidebar-link {
+    @apply flex items-center gap-3 px-6 py-3.5 text-slate-500 hover:text-accent hover:bg-accent/5 transition-all duration-300 cursor-pointer font-semibold text-sm relative border-l-[3px] border-transparent;
   }
 
-  .scan-line {
-    @apply fixed top-0 left-0 w-full h-[2px] bg-accent/5 pointer-events-none z-50;
-    animation: scan-line 6s linear infinite;
-    box-shadow: 0 0 8px rgba(193, 255, 0, 0.05);
+  .sidebar-link.active {
+    @apply bg-accent/5 text-accent border-l-accent font-bold;
   }
 
-  .mono-telemetry {
-    font-family: 'JetBrains Mono', 'Fira Code', 'Courier New', monospace;
-    @apply tracking-tighter;
-  }
-}
-
-@keyframes scan-line {
-  0% {
-    transform: translateY(-100vh);
+  .btn-primary {
+    @apply bg-accent hover:bg-accent-dark text-white font-bold h-12 px-8 rounded-xl transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-50 shadow-md shadow-accent/15;
   }
 
-  100% {
-    transform: translateY(100vh);
+  .btn-secondary {
+    @apply bg-white hover:bg-slate-50 text-slate-700 font-bold h-12 px-6 rounded-xl border border-slate-200 transition-all active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-50 shadow-sm;
+  }
+
+  /* Status Badges - Semantic & Professional */
+  .badge-status {
+    @apply text-[11px] font-black uppercase py-1.5 px-3 rounded-lg border flex items-center gap-1.5 justify-center;
   }
 }
 
 /* Custom Scrollbar */
 ::-webkit-scrollbar {
-  width: 4px;
+  width: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  @apply bg-background;
+  @apply bg-slate-50;
 }
 
 ::-webkit-scrollbar-thumb {
-  @apply bg-accent/20 hover:bg-accent/40 rounded-full transition-colors;
+  @apply bg-slate-200 hover:bg-slate-300 rounded-full transition-colors;
 }

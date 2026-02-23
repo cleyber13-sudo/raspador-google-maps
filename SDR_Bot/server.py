@@ -1,105 +1,166 @@
+"""Servidor Flask — Apenas rotas de API e inicialização."""
+
+import threading
+import functools
+import database as db
+import supabase_client as supa
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import threading
-import json
-import os
-import google.generativeai as genai
-from dotenv import load_dotenv
-from main import GoogleMapsScraper 
-from urllib.parse import quote
+from workers import worker_loop
 
-# Carregar variáveis de ambiente
-load_dotenv()
-genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+print = functools.partial(print, flush=True)
 
 app = Flask(__name__)
 CORS(app)
 
-# Armazenamento temporário de resultados (em memória para simplicidade)
-extraction_status = {
-    "running": False,
-    "last_results": [],
-    "error": None
-}
+# Fix #6: Lock para acesso concorrente ao extraction_status
+_status_lock = threading.Lock()
+extraction_status = {"running": False, "progress": 0, "status_message": "Aguardando tarefas..."}
 
-def run_scraper_task(nicho, cidade, estado, volume, delay):
-    global extraction_status
-    try:
-        extraction_status["running"] = True
-        extraction_status["error"] = None
-        
-        query = f"{nicho} em {cidade} {estado}"
-        bot = GoogleMapsScraper(nicho=nicho, cidade=cidade, headless=True)
-        
-        # O número de rolagens (volume) impacta a quantidade de leads
-        # Google Maps carrega ~10-20 novos leads por rolagem de página.
-        # Ajustado para ser mais agressivo: volume / 2
-        scroll_times = (volume // 2) if volume > 10 else 5
-        
-        results = bot.run(query, scroll_times=scroll_times, scroll_delay=delay)
-        
-        extraction_status["last_results"] = results
-    except Exception as e:
-        extraction_status["error"] = str(e)
-    finally:
-        extraction_status["running"] = False
+
+def _update_status(**kwargs):
+    with _status_lock:
+        extraction_status.update(kwargs)
+
+
+def _read_status() -> dict:
+    with _status_lock:
+        return dict(extraction_status)
+
+
+# --- Iniciar Worker de Background ---
+threading.Thread(target=worker_loop, args=(extraction_status,), daemon=True).start()
+
+
+# --- Rotas de API ---
 
 @app.route('/api/scrape', methods=['POST'])
 def start_scrape():
-    data = request.json
-    nicho = data.get('nicho', 'Clinica Odontologica')
-    cidade = data.get('cidade', 'São Paulo')
-    estado = data.get('estado', 'SP')
-    volume = int(data.get('volume', 20)) # Padrão 20 leads
-    delay = float(data.get('delay', 2.0))   # Padrão 2s
-    
-    if extraction_status["running"]:
-        return jsonify({"error": "Já existe uma extração em curso"}), 400
-    
-    thread = threading.Thread(target=run_scraper_task, args=(nicho, cidade, estado, volume, delay))
-    thread.start()
-    
-    return jsonify({"message": "Extração iniciada", "status": "running"})
+    return jsonify({
+        "message": "Tarefa na fila",
+        "task_id": db.add_task('scrape', request.json),
+        "status": "pending"
+    })
+
 
 @app.route('/api/status', methods=['GET'])
 def get_status():
-    return jsonify(extraction_status)
+    latest = db.get_latest_task()
+    if latest:
+        return jsonify({
+            "running": latest['status'] == 'running',
+            "status": latest['status'],
+            "progress": latest['progress'],
+            "status_message": latest['status_message'],
+            "error": latest['error'],
+            "last_results": latest['results'] or []
+        })
+    return jsonify(_read_status())
+
+
+@app.route('/api/leads', methods=['GET'])
+def get_leads():
+    n = request.args.get('nicho')
+    c = request.args.get('cidade')
+    e = request.args.get('estado')
+    # Fix #9: suporte a paginação real via query params
+    page = int(request.args.get('page', 1))
+    per_page = int(request.args.get('per_page', 5000))
+
+    raw_leads = supa.fetch_leads(nicho=n, cidade=c, estado=e,
+                                 limit=per_page, offset=(page - 1) * per_page)
+
+    return jsonify([{
+        "empresa": dl.get("empresa"),
+        "telefone": dl.get("telefone"),
+        "cidade": dl.get("cidade"),
+        "estado": dl.get("estado"),
+        "nicho": dl.get("nicho"),
+        "website": dl.get("website"),
+        "instagram": dl.get("instagram"),
+        "tipo_tel": dl.get("tipo_tel"),
+        "dores": dl.get("dores"),
+        "decisor": dl.get("decisor"),
+        "reclamacao": dl.get("reclamacao"),
+        "status": dl.get("status", "Novo"),
+        "email": dl.get("email")
+    } for dl in raw_leads])
+
+
+@app.route('/api/export', methods=['GET'])
+def export_leads():
+    n = request.args.get('nicho')
+    c = request.args.get('cidade')
+    e = request.args.get('estado')
+    
+    # Exportação busca um limite absurdamente alto para baixar "tudo" 
+    # ou podemos usar a capacidade máxima do Supabase/paginação interna se necessário futuramente.
+    # Por padrão, vamos botar 50.000 que atende muito bem a massa de dados atual num CSV único.
+    raw_leads = supa.fetch_leads(nicho=n, cidade=c, estado=e, limit=50000, offset=0)
+
+    return jsonify([{
+        "empresa": dl.get("empresa"),
+        "telefone": dl.get("telefone"),
+        "cidade": dl.get("cidade"),
+        "estado": dl.get("estado"),
+        "nicho": dl.get("nicho"),
+        "website": dl.get("website"),
+        "instagram": dl.get("instagram"),
+        "tipo_tel": dl.get("tipo_tel"),
+        "dores": dl.get("dores"),
+        "decisor": dl.get("decisor"),
+        "reclamacao": dl.get("reclamacao"),
+        "status": dl.get("status", "Novo"),
+        "email": dl.get("email")
+    } for dl in raw_leads])
+
 
 @app.route('/api/enrich', methods=['POST'])
-def enrich_leads():
-    data = request.json
-    leads = data.get('leads', [])
-    
-    if not leads:
-        return jsonify({"error": "Nenhum lead para enriquecer"}), 400
-        
-    try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        
-        # Criar prompt otimizado para extração em lote
-        leads_str = json.dumps(leads, ensure_ascii=False)
-        prompt = f"""
-        Analise a seguinte lista de leads extraídos do Google Maps. Para cada lead:
-        1. Identifique se o telefone é 'Celular', 'Fixo' ou 'Não identificado'.
-        2. Identifique 2 a 3 'Dores' (problemas ou necessidades) prováveis desse negócio baseando-se no nicho e nas informações (campo Info).
-        3. Se possível, identifique o nome de um decisor (dono, gerente etc).
+def start_enrich():
+    return jsonify({
+        "message": "Enriquecimento na fila",
+        "task_id": db.add_task('enrich', request.json),
+        "status": "pending"
+    })
 
-        Retorne EXATAMENTE um array JSON com a mesma quantidade de itens, mantendo os campos originais e ADICIONANDO:
-        'tipo_tel', 'dores' (array de strings), 'decisor'.
-        
-        Lista de leads: {leads_str}
-        """
-        
-        response = model.generate_content(prompt)
-        # Limpar a resposta da IA de possíveis blocos de código markdown
-        clean_text = response.text.strip('```json').strip('```').strip()
-        enriched_data = json.loads(clean_text)
-        
-        return jsonify(enriched_data)
-        
-    except Exception as e:
-        print(f"Erro IA: {e}")
-        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/instagram', methods=['POST'])
+def start_instagram():
+    return jsonify({
+        "message": "Busca de Instagram na fila",
+        "task_id": db.add_task('instagram', request.json),
+        "status": "pending"
+    })
+
+
+@app.route('/api/fullflow', methods=['POST'])
+def start_fullflow():
+    return jsonify({
+        "message": "Fluxo completo na fila",
+        "task_id": db.add_task('fullflow', request.json),
+        "status": "pending"
+    })
+
+
+@app.route('/api/leads/status', methods=['POST'])
+def update_lead_status():
+    data = request.json
+    empresa = data.get('empresa')
+    telefone = data.get('telefone')
+    new_status = data.get('status')
+
+    if not empresa or not new_status:
+        return jsonify({"error": "Parâmetros insuficientes"}), 400
+
+    # Fix #2: verificar se a atualização no Supabase foi bem-sucedida
+    response = supa.update("leads", {"status": new_status},
+                           {"empresa": empresa, "telefone": telefone})
+    if response is None or (hasattr(response, 'status_code')
+                            and response.status_code not in [200, 204]):
+        return jsonify({"error": "Falha ao atualizar status no banco"}), 500
+
+    return jsonify({"message": "Status atualizado"})
+
 
 if __name__ == '__main__':
     app.run(debug=True, port=5000)

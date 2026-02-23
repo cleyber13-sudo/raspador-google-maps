@@ -1,8 +1,12 @@
-selenium
+# Fix #14: versões fixadas para garantir reprodutibilidade
+selenium==4.40.0
+webdriver-manager==4.0.2
+flask==3.1.2
+flask-cors==6.0.2
+openai==2.20.0
+google-genai
+python-dotenv==1.2.1
+requests==2.32.5
 pandas
 openpyxl
-webdriver-manager
-flask
-flask-cors
-google-generativeai
-python-dotenv
+beautifulsoup4
