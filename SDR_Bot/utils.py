@@ -6,51 +6,103 @@ import functools
 print = functools.partial(print, flush=True)
 
 
+NAO_IDENTIFICADO = "Não identificado"
+
+# Valores que significam "não sabemos". Nunca devem sobrescrever um dado já salvo.
+LEAD_DEFAULTS = {
+    "empresa": NAO_IDENTIFICADO,
+    "telefone": NAO_IDENTIFICADO,
+    "website": NAO_IDENTIFICADO,
+    "instagram": NAO_IDENTIFICADO,
+    "tipo_tel": NAO_IDENTIFICADO,
+    "decisor": NAO_IDENTIFICADO,
+    "email": NAO_IDENTIFICADO,
+    "dores": [],
+    "reclamacao": "Sem reclamações recorrentes",
+    "status": "Novo",
+    "reviews": [],
+    "nota_google": NAO_IDENTIFICADO,
+    "avaliacoes_google": NAO_IDENTIFICADO,
+    "categoria_google": NAO_IDENTIFICADO,
+}
+
+_VAZIOS = (None, "", "None", "null", NAO_IDENTIFICADO, "Sem reclamações ocorrentes")
+
+
+def is_valid_phone(phone) -> bool:
+    """Indica se há um telefone de verdade (e não um marcador de ausência)."""
+    return phone is not None and str(phone).strip() not in _VAZIOS
+
+
+def _national_digits(phone) -> str:
+    """Só os dígitos, sem o DDI 55. Cuidado: 55 também é DDD (Santa Maria/RS)."""
+    digits = re.sub(r'\D', '', str(phone))
+    if digits.startswith('55') and len(digits) in (12, 13):
+        digits = digits[2:]
+    return digits
+
+
 def is_mobile_brazil(phone) -> bool:
     """Verifica se um número de telefone brasileiro é celular (tem o dígito 9)."""
-    if not phone or phone == "Não identificado":
+    if not is_valid_phone(phone):
         return False
-    clean_phone = re.sub(r'\D', '', str(phone))
-    if clean_phone.startswith('55') and len(clean_phone) > 10:
-        clean_phone = clean_phone[2:]
-    return len(clean_phone) == 11 and clean_phone[2] == '9'
+    digits = _national_digits(phone)
+    return len(digits) == 11 and digits[2] == '9'
 
 
 def format_phone(phone: str) -> str:
-    """Limpa e formata um número de telefone brasileiro, adicionando DDI 55 se necessário."""
-    if not phone or phone == "Não identificado":
+    """Formato único de gravação: só dígitos, com DDI 55 quando há DDD."""
+    if not is_valid_phone(phone):
         return phone
-    clean = re.sub(r'\D', '', str(phone))
-    if len(clean) in (10, 11):
+    clean = _national_digits(phone)
+    if len(clean) in (10, 11) and not clean.startswith('0'):  # 0800 não leva DDI
         clean = f"55{clean}"
     return clean
+
+
+def phone_variants(phone) -> list[str]:
+    """Todas as grafias com que o mesmo telefone pode já estar salvo no banco."""
+    if not is_valid_phone(phone):
+        return []
+    digits = _national_digits(phone)
+    variants = {str(phone).strip(), format_phone(phone), digits}
+    if len(digits) in (10, 11):
+        ddd, start, end = digits[:2], digits[2:-4], digits[-4:]
+        variants |= {
+            f"{area}{space}{start}{sep}{end}"
+            for area in (f"({ddd})", ddd)
+            for space in (" ", "")
+            for sep in ("-", " ", "")
+        }
+    elif len(digits) in (8, 9):
+        variants.add(f"{digits[:-4]}-{digits[-4:]}")
+    return sorted(variants)
+
+
+def known_fields(lead: dict) -> dict:
+    """Só os campos com informação real, seguros para gravar sobre um lead existente.
+
+    Deixa de fora os valores padrão, o `status` (que só o usuário altera) e as
+    chaves internas, que começam com "_".
+    """
+    return {
+        k: v for k, v in lead.items()
+        if not k.startswith("_") and k != "status"
+        and v not in _VAZIOS and v != [] and v != LEAD_DEFAULTS.get(k)
+    }
 
 
 def normalize_lead(lead: dict) -> dict:
     """Padroniza chaves para minúsculo e garante valores padrão."""
     norm = {k.lower(): v for k, v in lead.items()}
-    defaults = {
-        "empresa": "Não identificado",
-        "telefone": "Não identificado",
-        "website": "Não identificado",
-        "instagram": "Não identificado",
-        "tipo_tel": "Não identificado",
-        "decisor": "Não identificado",
-        "email": "Não identificado",
-        "dores": [],
-        "reclamacao": "Sem reclamações recorrentes",
-        "status": "Novo",
-        "reviews": [],          
-        "nota_google": "Não identificado",
-        "avaliacoes_google": "Não identificado",
-        "categoria_google": "Não identificado",
-    }
-    for k, v in defaults.items():
-        if k not in norm or norm[k] is None or norm[k] == "None" or norm[k] == "":
-            norm[k] = v
+    for k, v in LEAD_DEFAULTS.items():
+        if norm.get(k) in (None, "None", ""):
+            norm[k] = list(v) if isinstance(v, list) else v
+
+    norm["telefone"] = format_phone(norm["telefone"])
 
     # Ajustar tipo de telefone se identificado
-    if norm["telefone"] != "Não identificado" and norm.get("tipo_tel") == "Não identificado":
+    if is_valid_phone(norm["telefone"]) and norm["tipo_tel"] == NAO_IDENTIFICADO:
         norm["tipo_tel"] = "Celular" if is_mobile_brazil(norm["telefone"]) else "Fixo"
 
     return norm

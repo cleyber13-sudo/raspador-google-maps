@@ -92,6 +92,8 @@ def update_task(task_id, status=None, progress=None, status_message=None,
     if error is not None:
         updates.append("error = ?")
         params.append(error)
+    elif status == 'completed':     # erro de uma tentativa anterior não vale mais
+        updates.append("error = NULL")
     if retries is not None:
         updates.append("retries = ?")
         params.append(retries)
@@ -153,11 +155,24 @@ def handle_task_failure(task_id: int, error_msg: str):
         retries = task.get('retries', 0) or 0          # .get() defensivo
         max_retries = task.get('max_retries', 3) or 3  # .get() defensivo
         if retries < max_retries:
-            update_task(task_id, status='pending', retries=retries + 1, error=error_msg)
+            update_task(task_id, status='pending', retries=retries + 1, error=error_msg,
+                        status_message=f"Falhou; nova tentativa {retries + 1}/{max_retries}...")
         else:
             update_task(task_id, status='failed', error=error_msg)
     else:
         update_task(task_id, status='failed', error=error_msg)
+
+
+def recover_interrupted_tasks():
+    """Devolve à fila as tarefas que estavam rodando quando o servidor parou.
+
+    Chamar só na inicialização do worker, antes de ele pegar a primeira tarefa.
+    """
+    with _lock:
+        rows = _get_conn().execute("SELECT id FROM tasks WHERE status = 'running'").fetchall()
+    for row in rows:
+        handle_task_failure(row['id'], "Interrompida: o servidor foi reiniciado.")
+    return len(rows)
 
 
 # Inicializar ao importar

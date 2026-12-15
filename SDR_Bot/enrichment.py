@@ -9,7 +9,7 @@ import requests
 from urllib.parse import quote
 from openai import OpenAI
 from dotenv import load_dotenv
-from utils import normalize_lead, is_mobile_brazil, extract_json_from_text
+from utils import normalize_lead, known_fields, is_mobile_brazil, format_phone, extract_json_from_text
 import supabase_client as supa
 import database as db
 from social_scraper import SocialScraper
@@ -47,7 +47,7 @@ def process_instagram_contact(lead, scraper):
         try:
             ig_data = scraper.extract_instagram_data(ig_url)
             if ig_data and ig_data.get("whatsapp"):
-                new_tel = ig_data["whatsapp"]
+                new_tel = format_phone(ig_data["whatsapp"])
                 if is_mobile_brazil(new_tel) or not is_mobile_brazil(current_tel):
                     lead.update({
                         "telefone": new_tel,
@@ -75,7 +75,7 @@ def _build_enrich_prompt(batch: list) -> str:
         "- 'decisor': Nome do proprietário ou sócio (pode estimar um cargo genérico ou 'Não identificado' se faltarem dados).\n"
         "- 'dores': Lista de 3 desafios prováveis baseados no nicho (ex: 'Baixa presença digital', 'Atração de clientes').\n"
         "- 'reclamacao': SE (e SOMENTE SE) o campo Reviews contiver textos longos com críticas claras, descreva o problema em 1 frase curta. "
-        "Se o campo Reviews estiver vazio (ou tiver apenas o nome da empresa), retorne EXATAMENTE 'Sem reclamações ocorrentes'. NÃO invente problemas genéricos.\n"
+        "Se o campo Reviews estiver vazio (ou tiver apenas o nome da empresa), retorne EXATAMENTE 'Sem reclamações recorrentes'. NÃO invente problemas genéricos.\n"
         "- 'email': Email comercial se encontrar nos dados.\n"
         "NÃO tente adivinhar links de Instagram ou website — esses dados já vêm de outra fonte.\n"
         "Retorne APENAS um JSON contendo uma chave 'leads', que é uma lista de objetos com: empresa, decisor, email, dores, reclamacao.\n"
@@ -242,53 +242,77 @@ def _try_discover_instagram_from_google(lead: dict):
         print(f"  [AVISO] Erro ao buscar Instagram via Google: {e}")
 
 
+def _needs_enrichment(lead: dict) -> bool:
+    return lead.get('decisor') in (None, '', 'Não identificado') or not lead.get('dores')
+
+
+def enrich_with_ai(leads: list, on_progress) -> tuple[list, int]:
+    """Enriquece e salva os leads que precisam.
+
+    Retorna TODOS os leads, na mesma ordem, e quantos a IA deixou sem resposta.
+    """
+    results = [normalize_lead(l) for l in leads]
+    pending = [i for i, l in enumerate(results) if _needs_enrichment(l)]
+    batch_size, missed = 5, 0
+
+    for start in range(0, len(pending), batch_size):
+        on_progress(start / len(pending), start // batch_size + 1)
+        batch = pending[start:start + batch_size]
+        answers = _call_openai(_build_enrich_prompt([results[i] for i in batch])) or []
+        by_name = {str(a.get('empresa', '')).lower().strip(): a
+                   for a in answers if isinstance(a, dict)}
+
+        for i in batch:
+            lead = results[i]
+            answer = by_name.get(str(lead['empresa']).lower().strip())
+            if not answer:
+                missed += 1
+                continue
+            # Só entra o que a IA de fato trouxe; nome e telefone continuam os originais
+            news = {k: v for k, v in known_fields(answer).items()
+                    if k in ('decisor', 'email', 'dores', 'reclamacao')}
+            results[i] = normalize_lead({**lead, **news})
+            supa.save_lead(results[i], leads[i].get('telefone'))
+
+    return results, missed
+
+
+def find_instagram(leads: list, on_progress) -> list:
+    """Descobre Instagram e WhatsApp de cada lead e salva. Retorna todos, na mesma ordem."""
+    results = []
+    s_scraper = SocialScraper(headless=True, user=os.getenv("INSTAGRAM_USER"),
+                              password=os.getenv("INSTAGRAM_PW"))
+    try:
+        for idx, raw_lead in enumerate(leads):
+            on_progress(idx / len(leads), idx + 1)
+            original_phone = raw_lead.get("telefone")
+            lead = normalize_lead(raw_lead)
+            _try_discover_instagram_from_website(lead)
+            _try_discover_instagram_from_google(lead)
+            process_instagram_contact(lead, s_scraper)
+            supa.save_lead(lead, original_phone)
+            # A tela usa isto para achar o lead quando o telefone muda
+            lead["_telefone_anterior"] = original_phone
+            results.append(lead)
+            time.sleep(1)
+    finally:
+        s_scraper.close()
+    return results
+
+
+def completion_message(base: str, missed: int) -> str:
+    return f"{base} {missed} lead(s) ficaram sem resposta da IA." if missed else base
+
+
 def enrich_leads(task_id: int, payload: dict):
     """Executa o enriquecimento de leads com IA (OpenAI). Pula leads já enriquecidos."""
-    leads = payload.get('leads', [])
-
-    leads_to_process = [
-        l for l in leads
-        if not l.get('decisor') or l.get('decisor') == 'Não identificado'
-        or not l.get('dores') or len(l.get('dores', [])) == 0
-    ]
-    skipped = len(leads) - len(leads_to_process)
-    if skipped > 0:
-        print(f"DEBUG: {skipped} leads já enriquecidos, pulando. Processando {len(leads_to_process)}.")
-
-    if not leads_to_process:
-        db.update_task(task_id, status='completed', progress=100,
-                       status_message="Todos os leads já possuem enriquecimento!", results=leads)
-        return
-
-    batch_size, enriched_results = 5, []
-
     try:
-        for i in range(0, len(leads_to_process), batch_size):
-            batch = leads_to_process[i:i + batch_size]
-            db.update_task(task_id, progress=int((i / len(leads_to_process)) * 100),
-                           status_message=f"Enriquecendo lote {i // batch_size + 1}...")
-
-            prompt = _build_enrich_prompt(batch)
-            batch_data = _call_openai(prompt)
-
-            if batch_data:
-                for enriched_lead in batch_data:
-                    e_nome = str(enriched_lead.get('empresa', '')).lower().strip()
-                    original_lead = next(
-                        (l for l in batch
-                         if str(l.get('empresa') or l.get('Empresa', '')).lower().strip() == e_nome),
-                        {}
-                    )
-                    merged_lead = normalize_lead({**original_lead, **enriched_lead})
-                    enriched_results.append(merged_lead)
-                    supa.update("leads", merged_lead, {
-                        "empresa": merged_lead.get("empresa"),
-                        "telefone": merged_lead.get("telefone")
-                    })
-
-        db.update_task(task_id, status='completed', progress=100,
-                       status_message="Enriquecimento concluído!", results=enriched_results)
-
+        results, missed = enrich_with_ai(
+            payload.get('leads', []),
+            lambda done, n: db.update_task(task_id, progress=int(done * 100),
+                                           status_message=f"Enriquecendo lote {n}..."))
+        db.update_task(task_id, status='completed', progress=100, results=results,
+                       status_message=completion_message("Enriquecimento concluído!", missed))
     except Exception as e:
         db.handle_task_failure(task_id, str(e))  # Fix #7
 
@@ -296,32 +320,12 @@ def enrich_leads(task_id: int, payload: dict):
 def discover_instagram(task_id: int, payload: dict):
     """Fase separada: descobre Instagram via website, Google e extrai WhatsApp via SocialScraper."""
     leads = payload.get('leads', [])
-    updated_leads = []
-
     try:
-        ig_user, ig_pw = os.getenv("INSTAGRAM_USER"), os.getenv("INSTAGRAM_PW")
-        s_scraper = SocialScraper(headless=True, user=ig_user, password=ig_pw)
-
-        for idx, lead in enumerate(leads):
-            lead = normalize_lead(lead)
-            pct = int(((idx + 1) / len(leads)) * 100)
-            db.update_task(task_id, progress=pct,
-                           status_message=f"Buscando Instagram ({idx + 1}/{len(leads)})...")
-
-            _try_discover_instagram_from_website(lead)
-            _try_discover_instagram_from_google(lead)
-            process_instagram_contact(lead, s_scraper)
-
-            updated_leads.append(lead)
-            supa.update("leads", lead, {
-                "empresa": lead.get("empresa"),
-                "telefone": lead.get("telefone")
-            })
-            time.sleep(1)
-
-        s_scraper.close()
+        results = find_instagram(
+            leads,
+            lambda done, n: db.update_task(task_id, progress=int(done * 100),
+                                           status_message=f"Buscando Instagram ({n}/{len(leads)})..."))
         db.update_task(task_id, status='completed', progress=100,
-                       status_message="Busca de Instagram concluída!", results=updated_leads)
-
+                       status_message="Busca de Instagram concluída!", results=results)
     except Exception as e:
         db.handle_task_failure(task_id, str(e))  # Fix #7

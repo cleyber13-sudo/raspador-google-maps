@@ -34,7 +34,27 @@ interface Lead {
   nota_google?: string;
   avaliacoes_google?: string;
   categoria_google?: string;
+  _telefone_anterior?: string; // vem da busca de Instagram, que pode trocar o telefone
 }
+
+// Só os dígitos, sem o DDI 55 (que também é DDD: por isso a checagem de tamanho)
+const phoneDigits = (phone?: string | null): string => {
+  const digits = (phone || '').replace(/\D/g, '');
+  return digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+};
+
+const formatPhone = (phone?: string): string => {
+  const d = phoneDigits(phone);
+  if ((d.length !== 10 && d.length !== 11) || d.startsWith('0')) return phone || '';
+  return `(${d.slice(0, 2)}) ${d.slice(2, -4)}-${d.slice(-4)}`;
+};
+
+const isSameLead = (original: Lead, updated: Lead): boolean => {
+  const name = (l: Lead) => (l.empresa || '').toLowerCase().trim();
+  if (name(original) !== name(updated)) return false;
+  const updatedPhone = '_telefone_anterior' in updated ? updated._telefone_anterior : updated.telefone;
+  return phoneDigits(original.telefone) === phoneDigits(updatedPhone);
+};
 
 export default function App() {
   const [nicho, setNicho] = useState('Clinica Odontologica');
@@ -48,9 +68,9 @@ export default function App() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [waMessage] = useState('Olá! Vi sua empresa [Empresa] no Google e gostaria de conversar.');
-  const [isEnriching, setIsEnriching] = useState(false);
+  const [, setIsEnriching] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [totalSteps, setTotalSteps] = useState(0);
+  const [, setTotalSteps] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [searchTerm, setSearchTerm] = useState('');
@@ -72,24 +92,18 @@ export default function App() {
             const newResults: Lead[] = res.data.last_results || [];
 
             setLeads(prev => {
-              // Se for uma tarefa de extração, substitui tudo
-              if (prev.length === 0 || newResults.length > 50) {
+              // Só enriquecimento e Instagram devolvem parte da lista; o resto substitui tudo
+              const isPartial = res.data.type === 'enrich' || res.data.type === 'instagram';
+              if (prev.length === 0 || !isPartial) {
                 return newResults;
               }
-              // Se for uma tarefa de enriquecimento, faz o merge
               return prev.map(original => {
-                const o_nome = (original.empresa || '').toLowerCase().trim();
-                const o_tel = (original.telefone || '').replace(/\D/g, '');
-
-                const enriched = newResults.find(e => {
-                  const e_nome = (e.empresa || '').toLowerCase().trim();
-                  const e_tel = (e.telefone || '').replace(/\D/g, '');
-                  return (e_nome === o_nome) && (e_tel === o_tel || !e_tel || !o_tel);
-                });
-                return enriched ? { ...original, ...enriched } : original;
+                const enriched = newResults.find(e => isSameLead(original, e));
+                return enriched ? { ...original, ...enriched, status: original.status } : original;
               });
             });
 
+            setStatusMessage(res.data.status_message || '');
             setStatus('done');
             setProgress(0);
             setTotalSteps(0);
@@ -191,6 +205,7 @@ export default function App() {
         params: { nicho, cidade, estado }
       });
       setLeads(res.data);
+      setStatusMessage('');
       setCurrentPage(1);
       setStatus('done');
     } catch (e: any) {
@@ -326,7 +341,7 @@ export default function App() {
             <div className="flex items-center gap-2.5">
               <div className={`w-2.5 h-2.5 rounded-full ${status === 'running' ? 'bg-info animate-pulse' : 'bg-success'}`} />
               <span className="text-xs font-bold text-slate-800 tracking-wide">
-                {status === 'running' ? (statusMessage || 'Varrendo...') : 'Online'}
+                {status === 'running' ? (statusMessage || 'Varrendo...') : (status === 'done' && statusMessage) || 'Online'}
               </span>
             </div>
           </div>
@@ -606,7 +621,7 @@ export default function App() {
                             <td>
                               <div className="flex items-center gap-2">
                                 <Zap className="w-4 h-4 text-emerald-500 fill-current opacity-70" />
-                                <div className="font-mono text-xs text-slate-900 font-bold">{lead.telefone}</div>
+                                <div className="font-mono text-xs text-slate-900 font-bold">{formatPhone(lead.telefone)}</div>
                               </div>
                               {lead.tipo_tel && <div className="text-[10px] text-slate-400 mt-1 uppercase tracking-widest font-black ml-6">{lead.tipo_tel}</div>}
                             </td>

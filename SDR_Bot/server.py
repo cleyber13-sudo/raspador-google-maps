@@ -1,5 +1,6 @@
 """Servidor Flask — Apenas rotas de API e inicialização."""
 
+import os
 import threading
 import functools
 import database as db
@@ -28,8 +29,12 @@ def _read_status() -> dict:
         return dict(extraction_status)
 
 
-# --- Iniciar Worker de Background ---
-threading.Thread(target=worker_loop, args=(extraction_status,), daemon=True).start()
+def start_worker():
+    """Inicia o worker. Deve haver um único por banco de tarefas."""
+    recovered = db.recover_interrupted_tasks()
+    if recovered:
+        print(f"{recovered} tarefa(s) interrompida(s) devolvida(s) à fila.")
+    threading.Thread(target=worker_loop, args=(extraction_status,), daemon=True).start()
 
 
 # --- Rotas de API ---
@@ -48,11 +53,13 @@ def get_status():
     latest = db.get_latest_task()
     if latest:
         return jsonify({
+            "type": latest['type'],
             "running": latest['status'] == 'running',
             "status": latest['status'],
             "progress": latest['progress'],
             "status_message": latest['status_message'],
-            "error": latest['error'],
+            # Enquanto houver nova tentativa, o erro não é definitivo
+            "error": latest['error'] if latest['status'] == 'failed' else None,
             "last_results": latest['results'] or []
         })
     return jsonify(_read_status())
@@ -152,15 +159,17 @@ def update_lead_status():
     if not empresa or not new_status:
         return jsonify({"error": "Parâmetros insuficientes"}), 400
 
-    # Fix #2: verificar se a atualização no Supabase foi bem-sucedida
-    response = supa.update("leads", {"status": new_status},
-                           {"empresa": empresa, "telefone": telefone})
-    if response is None or (hasattr(response, 'status_code')
-                            and response.status_code not in [200, 204]):
+    updated = supa.update("leads", {"status": new_status},
+                          {"empresa": empresa, "telefone": telefone})
+    if updated is None:
         return jsonify({"error": "Falha ao atualizar status no banco"}), 500
+    if updated == 0:
+        return jsonify({"error": "Lead não encontrado no banco"}), 404
 
     return jsonify({"message": "Status atualizado"})
 
 
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    start_worker()
+    # use_reloader=False: o recarregamento abre um 2º processo, com um 2º worker
+    app.run(debug=os.getenv("FLASK_DEBUG") == "1", use_reloader=False, port=5000)
