@@ -16,6 +16,7 @@ load_dotenv()
 # Config Supabase
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+LEADS_TABLE = os.getenv("SUPABASE_TABLE", "").strip() or "leads"
 
 
 def _headers(content_type=False):
@@ -31,7 +32,7 @@ def _headers(content_type=False):
 
 def update_lead(empresa, original_tel, new_tel, tipo):
     print(f"Atualizando {empresa}: {original_tel} -> {new_tel} ({tipo})")
-    url = f"{SUPABASE_URL}/rest/v1/leads?empresa=eq.{quote(empresa)}&telefone=eq.{quote(str(original_tel))}"
+    url = f"{SUPABASE_URL}/rest/v1/{LEADS_TABLE}?empresa=eq.{quote(empresa)}&telefone=eq.{quote(str(original_tel))}"
     data = {"telefone": new_tel, "tipo_tel": tipo}
     res = requests.patch(url, json=data, headers=_headers(content_type=True))
     return res.status_code
@@ -41,7 +42,7 @@ def main():
     print("Iniciando varredura de sincronização do Instagram...")
 
     # Buscar todos os leads do Supabase
-    url = f"{SUPABASE_URL}/rest/v1/leads?select=empresa,telefone,tipo_tel,instagram"
+    url = f"{SUPABASE_URL}/rest/v1/{LEADS_TABLE}?select=empresa,telefone,tipo_tel,instagram"
     res = requests.get(url, headers=_headers())
     if res.status_code != 200:
         print(f"Erro ao buscar leads: {res.text}")

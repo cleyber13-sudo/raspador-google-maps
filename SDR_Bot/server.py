@@ -129,7 +129,7 @@ def export_leads():
 
 
 def _update_lead(body, changes):
-    updated = supa.update("leads", changes, {"empresa": body['empresa'], "telefone": body.get('telefone')})
+    updated = supa.update(supa.LEADS_TABLE, changes, {"empresa": body['empresa'], "telefone": body.get('telefone')})
     if updated is None:
         return jsonify({"error": "Falha ao gravar no banco"}), 500
     if updated == 0:
@@ -174,4 +174,6 @@ def update_lead_contact():
 if __name__ == '__main__':
     start_worker()
     # use_reloader=False: o recarregamento abre um 2º processo, com um 2º worker
-    app.run(debug=os.getenv("FLASK_DEBUG") == "1", use_reloader=False, port=5000)
+    # HOST/PORT: na VPS o Flask fica só em 127.0.0.1 e o nginx o publica com senha
+    app.run(debug=os.getenv("FLASK_DEBUG") == "1", use_reloader=False,
+            host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "5000")))

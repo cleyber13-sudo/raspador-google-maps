@@ -13,6 +13,9 @@ load_dotenv(override=True)
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+# Nome da tabela de leads. Num Supabase compartilhado com outro sistema, use um nome
+# próprio (ex.: raspador_leads) para não misturar com as tabelas dele.
+LEADS_TABLE = os.getenv("SUPABASE_TABLE", "").strip() or "leads"
 
 
 def _headers(content_type=False, prefer=None):
@@ -62,7 +65,7 @@ def missing_columns() -> frozenset:
         return _missing["columns"]
 
     def exists(columns):
-        res = requests.request("GET", f"{SUPABASE_URL}/rest/v1/leads", headers=_headers(), timeout=20,
+        res = requests.request("GET", f"{SUPABASE_URL}/rest/v1/{LEADS_TABLE}", headers=_headers(), timeout=20,
                                params={"select": ",".join(columns), "limit": 1})
         if res.status_code not in (200, 400):
             raise requests.RequestException(f"status {res.status_code}")
@@ -123,12 +126,13 @@ def _insert_new(table, leads) -> int:
     return 0
 
 
-def upsert_leads(leads, table="leads") -> int:
+def upsert_leads(leads, table=None) -> int:
     """Salva leads com telefone e retorna quantos foram gravados.
 
     Lead novo entra completo. Lead que já existe recebe só os campos com informação
     real: uma nova varredura não pode apagar status, decisor, e-mail ou dores.
     """
+    table = table or LEADS_TABLE
     if not SUPABASE_URL or not SUPABASE_KEY:
         print("ERRO: Credenciais Supabase ausentes.")
         return 0
@@ -165,7 +169,7 @@ def mark_closed(leads) -> int:
     """Anota no banco as empresas já salvas que fecharam. Não cria lead novo."""
     if {"place_id", "situacao_google"} & missing_columns():
         return 0
-    return sum(update("leads", {"situacao_google": l["situacao_google"]}, {"place_id": l["place_id"]}) or 0
+    return sum(update(LEADS_TABLE, {"situacao_google": l["situacao_google"]}, {"place_id": l["place_id"]}) or 0
                for l in leads if l.get("place_id"))
 
 
@@ -180,11 +184,11 @@ def save_lead(lead, original_phone) -> bool:
         return False
     match = {"empresa": lead.get("empresa"), "telefone": original_phone}
     changes = known_fields(lead)
-    rows = update("leads", changes, match)
+    rows = update(LEADS_TABLE, changes, match)
     if rows is None and "telefone" in changes:
         # O telefone novo pode já pertencer a outro lead: mantém o antigo e salva o resto.
         changes = {k: v for k, v in changes.items() if k not in ("telefone", "tipo_tel")}
-        rows = update("leads", changes, match)
+        rows = update(LEADS_TABLE, changes, match)
         if rows and is_valid_phone(original_phone):
             lead["telefone"] = format_phone(original_phone)
             lead["tipo_tel"] = "Celular" if is_mobile_brazil(original_phone) else "Fixo"
@@ -198,7 +202,7 @@ def check_exists(phone):
     if not SUPABASE_URL or not SUPABASE_KEY or not phone:
         return False
     clean_phone = re.sub(r'\D', '', str(phone))
-    url = f"{SUPABASE_URL}/rest/v1/leads?telefone=eq.{clean_phone}&select=id"
+    url = f"{SUPABASE_URL}/rest/v1/{LEADS_TABLE}?telefone=eq.{clean_phone}&select=id"
     try:
         res = requests.get(url, headers=_headers())
         return len(res.json()) > 0 if res.status_code == 200 else False
@@ -235,7 +239,7 @@ def fetch_leads(nicho=None, cidade=None, estado=None, limit=1000, offset=0, reto
 
     while remaining > 0:
         current_limit = min(remaining, chunk_size)
-        url = f"{SUPABASE_URL}/rest/v1/leads?select=*&order=id.desc&limit={current_limit}&offset={current_offset}"
+        url = f"{SUPABASE_URL}/rest/v1/{LEADS_TABLE}?select=*&order=id.desc&limit={current_limit}&offset={current_offset}"
         
         if nicho:
             url += f"&nicho=ilike.*{quote(nicho)}*"

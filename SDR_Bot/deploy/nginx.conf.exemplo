@@ -1,0 +1,26 @@
+# Trechos para o site do raspador no nginx (aaPanel: Site > Config, dentro do bloco server HTTPS).
+# Front-end compilado em SDR_Bot/frontend/dist; /api vai para o Flask em 127.0.0.1:5000.
+# Acesso protegido por senha: crie o arquivo com
+#   printf 'USUARIO:%s\n' "$(openssl passwd -apr1)" > /www/server/nginx/conf/raspador.htpasswd
+
+    root /www/wwwroot/raspador/SDR_Bot/frontend/dist;
+    index index.html;
+
+    auth_basic "Raspador";
+    auth_basic_user_file /www/server/nginx/conf/raspador.htpasswd;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;   # exportação e listas grandes
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # Nunca servir arquivos de configuração ou dados
+    location ~ /\.(env|git) { deny all; }

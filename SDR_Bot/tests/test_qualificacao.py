@@ -59,7 +59,7 @@ class Situacao(unittest.TestCase):
         with mock.patch.object(supa, "missing_columns", return_value=frozenset()), \
                 mock.patch.object(supa, "update", return_value=1) as update:
             supa.mark_closed([{"place_id": "ChIJ1", "situacao_google": "Fechada permanentemente"}, {"place_id": ""}])
-        update.assert_called_once_with("leads", {"situacao_google": "Fechada permanentemente"}, {"place_id": "ChIJ1"})
+        update.assert_called_once_with(supa.LEADS_TABLE, {"situacao_google": "Fechada permanentemente"}, {"place_id": "ChIJ1"})
 
 
 class Pontos(unittest.TestCase):
