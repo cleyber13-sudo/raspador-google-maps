@@ -51,6 +51,7 @@ def init_db():
             ("max_retries", "ALTER TABLE tasks ADD COLUMN max_retries INTEGER DEFAULT 3"),
             ("error",       "ALTER TABLE tasks ADD COLUMN error TEXT"),
             ("results",     "ALTER TABLE tasks ADD COLUMN results TEXT"),
+            ("cancel_requested", "ALTER TABLE tasks ADD COLUMN cancel_requested INTEGER DEFAULT 0"),
             ("progress",    "ALTER TABLE tasks ADD COLUMN progress INTEGER DEFAULT 0"),
         ]
         for col, sql in migrations:
@@ -58,6 +59,50 @@ def init_db():
                 conn.execute(sql)
                 print(f"DB MIGRAÇÃO: coluna '{col}' adicionada à tabela tasks.")
         conn.commit()
+
+
+class TaskCancelled(Exception):
+    """O usuário pediu para cancelar a tarefa."""
+
+
+def report_progress(task_id, progress, message):
+    """Atualiza o andamento. É também o ponto em que um cancelamento interrompe a tarefa."""
+    with _lock:
+        row = _get_conn().execute("SELECT cancel_requested FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row and row["cancel_requested"]:
+        raise TaskCancelled()
+    update_task(task_id, progress=int(progress), status_message=message)
+
+
+def cancel_task(task_id) -> bool:
+    """Cancela já se estiver na fila; se estiver rodando, pede a parada. False = já terminou."""
+    with _lock:
+        conn = _get_conn()
+        waiting = conn.execute(
+            "UPDATE tasks SET status = 'cancelled', status_message = 'Cancelada.' "
+            "WHERE id = ? AND status = 'pending'", (task_id,)).rowcount
+        running = conn.execute(
+            "UPDATE tasks SET cancel_requested = 1, status_message = 'Cancelando...' "
+            "WHERE id = ? AND status = 'running'", (task_id,)).rowcount
+        conn.commit()
+    return bool(waiting or running)
+
+
+def list_tasks(limit=30):
+    """Últimas tarefas, sem os leads (que podem ser muitos)."""
+    with _lock:
+        rows = _get_conn().execute(
+            "SELECT id, type, status, progress, status_message, payload, error, created_at, updated_at, "
+            "CASE WHEN results IS NULL THEN 0 ELSE json_array_length(results) END AS total "
+            "FROM tasks ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    tasks = []
+    for row in rows:
+        task = dict(row)
+        payload = json.loads(task.pop("payload") or "{}")
+        task["descricao"] = (f"{payload.get('nicho')} em {payload.get('cidade')}" if payload.get("nicho")
+                             else f"{len(payload.get('leads', []))} leads")
+        tasks.append(task)
+    return tasks
 
 
 def add_task(task_type, payload):
@@ -148,17 +193,17 @@ def get_pending_task():
     return None
 
 
-def handle_task_failure(task_id: int, error_msg: str):
+def handle_task_failure(task_id: int, error_msg: str, retry: bool = True):
     """Centraliza lógica de retry (era duplicada 3x). Defensivo contra schema antigo."""
     task = get_task(task_id)
     if task:
         retries = task.get('retries', 0) or 0          # .get() defensivo
         max_retries = task.get('max_retries', 3) or 3  # .get() defensivo
-        if retries < max_retries:
+        if retry and retries < max_retries:
             update_task(task_id, status='pending', retries=retries + 1, error=error_msg,
                         status_message=f"Falhou; nova tentativa {retries + 1}/{max_retries}...")
         else:
-            update_task(task_id, status='failed', error=error_msg)
+            update_task(task_id, status='failed', error=error_msg, status_message="Falhou.")
     else:
         update_task(task_id, status='failed', error=error_msg)
 
@@ -169,8 +214,12 @@ def recover_interrupted_tasks():
     Chamar só na inicialização do worker, antes de ele pegar a primeira tarefa.
     """
     with _lock:
-        rows = _get_conn().execute("SELECT id FROM tasks WHERE status = 'running'").fetchall()
+        rows = _get_conn().execute(
+            "SELECT id, cancel_requested FROM tasks WHERE status = 'running'").fetchall()
     for row in rows:
+        if row['cancel_requested']:
+            update_task(row['id'], status='cancelled', status_message='Cancelada.')
+            continue
         handle_task_failure(row['id'], "Interrompida: o servidor foi reiniciado.")
     return len(rows)
 

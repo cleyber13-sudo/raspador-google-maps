@@ -7,6 +7,12 @@ print = functools.partial(print, flush=True)
 
 
 NAO_IDENTIFICADO = "Não identificado"
+SEM_SITE = "Sem site"  # conferido no Maps; diferente de "não sabemos"
+
+# Só o usuário altera estes campos: nenhuma varredura ou IA pode gravar neles
+USER_FIELDS = ("status", "ultimo_contato", "proximo_contato", "anotacoes")
+# Campos que o próprio banco preenche
+DB_FIELDS = ("id", "created_at", "updated_at")
 
 # Valores que significam "não sabemos". Nunca devem sobrescrever um dado já salvo.
 LEAD_DEFAULTS = {
@@ -24,6 +30,7 @@ LEAD_DEFAULTS = {
     "nota_google": NAO_IDENTIFICADO,
     "avaliacoes_google": NAO_IDENTIFICADO,
     "categoria_google": NAO_IDENTIFICADO,
+    "endereco": NAO_IDENTIFICADO,
 }
 
 _VAZIOS = (None, "", "None", "null", NAO_IDENTIFICADO, "Sem reclamações ocorrentes")
@@ -39,6 +46,8 @@ def _national_digits(phone) -> str:
     digits = re.sub(r'\D', '', str(phone))
     if digits.startswith('55') and len(digits) in (12, 13):
         digits = digits[2:]
+    if len(digits) in (11, 12) and digits[0] == '0' and digits[1:4] not in ('800', '300', '500'):
+        digits = digits[1:]  # zero de longa distância: 085 3222-0000
     return digits
 
 
@@ -82,14 +91,19 @@ def phone_variants(phone) -> list[str]:
 def known_fields(lead: dict) -> dict:
     """Só os campos com informação real, seguros para gravar sobre um lead existente.
 
-    Deixa de fora os valores padrão, o `status` (que só o usuário altera) e as
-    chaves internas, que começam com "_".
+    Deixa de fora os valores padrão, os campos do usuário e do banco, e as chaves
+    internas, que começam com "_".
     """
     return {
         k: v for k, v in lead.items()
-        if not k.startswith("_") and k != "status"
+        if not k.startswith("_") and k not in USER_FIELDS + DB_FIELDS
         and v not in _VAZIOS and v != [] and v != LEAD_DEFAULTS.get(k)
     }
+
+
+def is_known(lead: dict, field: str) -> bool:
+    """O campo tem informação real?"""
+    return field in known_fields({field: lead.get(field)})
 
 
 def normalize_lead(lead: dict) -> dict:
@@ -98,6 +112,10 @@ def normalize_lead(lead: dict) -> dict:
     for k, v in LEAD_DEFAULTS.items():
         if norm.get(k) in (None, "None", ""):
             norm[k] = list(v) if isinstance(v, list) else v
+
+    # Versões antigas gravavam as linhas do cartão (nome, nota, endereço) como avaliações
+    if norm["reviews"] and norm["reviews"][0] == norm["empresa"]:
+        norm["reviews"] = []
 
     norm["telefone"] = format_phone(norm["telefone"])
 

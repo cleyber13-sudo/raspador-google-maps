@@ -6,7 +6,7 @@ import time
 import requests
 import functools
 from dotenv import load_dotenv
-from utils import format_phone, is_mobile_brazil, is_valid_phone, known_fields, phone_variants
+from utils import DB_FIELDS, format_phone, is_mobile_brazil, is_valid_phone, known_fields, phone_variants
 
 print = functools.partial(print, flush=True)
 load_dotenv(override=True)
@@ -47,6 +47,43 @@ def _request(method, url, max_attempts=3, **kwargs):
     return res
 
 
+# Colunas criadas por sql/001_melhorias.sql. Enquanto o usuário não rodar o arquivo, elas
+# ficam de fora das gravações: uma coluna inexistente faria o Supabase recusar o lead inteiro.
+NEW_COLUMNS = ("place_id", "maps_url", "endereco", "cnpj", "razao_social", "data_abertura",
+               "ultimo_contato", "proximo_contato", "anotacoes")
+_missing = {"columns": frozenset(NEW_COLUMNS), "checked_at": None}
+
+
+def missing_columns() -> frozenset:
+    """Quais das colunas novas ainda não existem no banco (confere no máximo 1 vez por minuto)."""
+    checked_at = _missing["checked_at"]
+    if checked_at is not None and (not _missing["columns"] or time.monotonic() - checked_at < 60):
+        return _missing["columns"]
+
+    def exists(columns):
+        res = requests.request("GET", f"{SUPABASE_URL}/rest/v1/leads", headers=_headers(), timeout=20,
+                               params={"select": ",".join(columns), "limit": 1})
+        if res.status_code not in (200, 400):
+            raise requests.RequestException(f"status {res.status_code}")
+        return res.status_code == 200
+
+    try:
+        missing = [] if exists(NEW_COLUMNS) else [c for c in NEW_COLUMNS if not exists([c])]
+    except requests.RequestException as e:
+        print(f"AVISO: Não consegui conferir as colunas do banco: {e}")
+        return _missing["columns"]
+    if missing:
+        print(f"AVISO: Rode sql/001_melhorias.sql no Supabase. Colunas ausentes: {', '.join(missing)}")
+    _missing.update(columns=frozenset(missing), checked_at=time.monotonic())
+    return _missing["columns"]
+
+
+def _writable(data: dict) -> dict:
+    """Só o que pode ir para o banco: sem chaves internas e sem colunas que não existem."""
+    skip = missing_columns().union(DB_FIELDS)
+    return {k: v for k, v in data.items() if not k.startswith("_") and k not in skip}
+
+
 def _ok(res) -> bool:
     return res is not None and res.status_code < 300
 
@@ -70,6 +107,7 @@ def _insert_new(table, leads) -> int:
     """Insere leads novos. Se o lote for recusado, tenta um a um para salvar o máximo."""
     if not leads:
         return 0
+    leads = [_writable(lead) for lead in leads]
     keys = {k for lead in leads for k in lead}
     rows = [{k: lead.get(k) for k in keys} for lead in leads]  # a API exige chaves iguais no lote
     res = _request("POST", f"{SUPABASE_URL}/rest/v1/{table}", json=rows,
@@ -171,13 +209,13 @@ def update(table, data, match_params):
         else:
             params[key] = f"eq.{value}"
     # `params` codifica a URL: sem isso, "Silva & Souza" quebrava o filtro.
-    res = _request("PATCH", f"{SUPABASE_URL}/rest/v1/{table}", json=data,
+    res = _request("PATCH", f"{SUPABASE_URL}/rest/v1/{table}", json=_writable(data),
                    params={**params, "select": "id"},
                    headers=_headers(content_type=True, prefer="return=representation"))
     return len(res.json()) if _ok(res) else None
 
 
-def fetch_leads(nicho=None, cidade=None, estado=None, limit=1000, offset=0):
+def fetch_leads(nicho=None, cidade=None, estado=None, limit=1000, offset=0, retorno_ate=None):
     """Busca leads do Supabase com filtros opcionais e suporte a paginação iterativa (para burlar o limite nativo de 1000 da API)."""
     from urllib.parse import quote
     
@@ -197,7 +235,10 @@ def fetch_leads(nicho=None, cidade=None, estado=None, limit=1000, offset=0):
         if estado:
             url += f"&estado=ilike.*{quote(estado)}*"
             
-        res = requests.get(url, headers=_headers())
+        if retorno_ate:
+            url += f"&proximo_contato=lte.{quote(retorno_ate)}"
+
+        res = requests.get(url, headers=_headers(), timeout=30)
         if res.status_code == 200:
             data = res.json()
             for item in data:
