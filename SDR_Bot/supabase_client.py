@@ -211,6 +211,17 @@ def check_exists(phone):
         return False
 
 
+def has_leads(nicho: str, cidade: str, estado: str) -> bool:
+    """Já existe algum lead deste nicho nesta cidade? (para pular cidades já varridas)"""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return False
+    params = {"select": "id", "limit": 1, "nicho": f"ilike.{nicho}", "cidade": f"ilike.{cidade}"}
+    if estado:
+        params["estado"] = f"ilike.{estado}"
+    res = _request("GET", f"{SUPABASE_URL}/rest/v1/{LEADS_TABLE}", headers=_headers(), params=params)
+    return _ok(res) and bool(res.json())
+
+
 def update(table, data, match_params):
     """Atualiza registros e retorna quantos foram alterados (None = falha na API)."""
     if not SUPABASE_URL or not SUPABASE_KEY:

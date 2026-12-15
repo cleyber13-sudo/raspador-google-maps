@@ -7,6 +7,8 @@ import type { Lead, Templates } from './lead';
 import ContactPanel from './ContactPanel';
 import MessagesView from './MessagesView';
 import TasksView from './TasksView';
+import CitySelector from './CitySelector';
+import type { Local } from './CitySelector';
 
 type View = 'dashboard' | 'history' | 'tasks' | 'messages';
 const PARTIAL_TASKS = ['enrich', 'instagram']; // devolvem só os leads enviados
@@ -36,6 +38,14 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
   const [bairros, setBairros] = useState('');
   const [bairrosAuto, setBairrosAuto] = useState(false);
   const [estado, setEstado] = useState('CE');
+  // Cidades da varredura (cada uma com o seu estado); ficam salvas no navegador
+  const [locais, setLocais] = useState<Local[]>(() => {
+    try { return JSON.parse(localStorage.getItem('raspador_cidades') || '') as Local[]; }
+    catch { return [{ cidade: 'Fortaleza', uf: 'CE' }]; }
+  });
+  const [pausa, setPausa] = useState(30);
+  const [pularFeitas, setPularFeitas] = useState(true);
+  useEffect(() => { localStorage.setItem('raspador_cidades', JSON.stringify(locais)); }, [locais]);
   const [volume, setVolume] = useState(50);
   const [delay] = useState(4.0);
   const [modoDetalhado, setModoDetalhado] = useState(false);
@@ -115,11 +125,20 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
     }
   };
 
+  const resumoLocais = locais.length === 1 ? `${locais[0].cidade} - ${locais[0].uf}` : `${locais.length} cidades`;
   const searchPayload = () => ({
-    nicho, cidade, estado, bairros, bairros_auto: bairrosAuto, volume, delay, modo_rapido: !modoDetalhado,
+    nicho, locais, cidade: resumoLocais, bairros: locais.length > 1 ? '' : bairros, bairros_auto: bairrosAuto,
+    volume, delay, modo_rapido: !modoDetalhado, pausa, pular_feitas: pularFeitas,
   });
-  const startScrape = () => startTask('scrape', searchPayload());
-  const startFullFlow = () => startTask('fullflow', searchPayload());
+  const canSearch = () => {
+    if (!nicho.trim() || locais.length === 0) {
+      setError('Informe o nicho e escolha pelo menos uma cidade.');
+      return false;
+    }
+    return true;
+  };
+  const startScrape = () => { if (canSearch()) startTask('scrape', searchPayload()); };
+  const startFullFlow = () => { if (canSearch()) startTask('fullflow', searchPayload()); };
 
   const enrichLeads = () => {
     const pending = leads.filter(l => !l.dores?.length);
@@ -397,7 +416,7 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
                 </div>
                 <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none">Localização</div>
               </div>
-              <h3 className="text-xl font-bold text-slate-900 leading-tight truncate">{cidade}</h3>
+              <h3 className="text-xl font-bold text-slate-900 leading-tight truncate" title={locais.map(l => `${l.cidade}-${l.uf}`).join(', ')}>{activeView === 'dashboard' ? (locais.length ? resumoLocais : '—') : cidade}</h3>
             </div>
 
             <div className="stat-card group">
@@ -412,75 +431,72 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
           </div>
 
           {activeView === 'dashboard' ? (
-            <div className="card-base mb-10 p-2 flex flex-wrap gap-2 items-center">
-              <div className="flex-1 flex gap-2">
-                <div className="relative flex-1 min-w-[200px]">
-                  <Tag className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input
-                    placeholder="Nicho (ex: Clinica Odontologica)"
-                    value={nicho}
-                    onChange={e => setNicho(e.target.value)}
-                    className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800"
-                  />
+            <div className="card-base mb-10 p-4 space-y-4">
+              <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)]">
+                <div className="space-y-3">
+                  <div className="relative">
+                    <Tag className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      placeholder="Nicho (ex: Associação Militar)"
+                      value={nicho}
+                      onChange={e => setNicho(e.target.value)}
+                      className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800"
+                    />
+                  </div>
+                  <div className="flex gap-3">
+                    <div className="relative flex-1">
+                      <MapPin className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 opacity-50" />
+                      <input
+                        placeholder={locais.length > 1 ? 'Bairros: só para uma cidade' : 'Bairros (opcionais, separados por vírgula)'}
+                        value={locais.length > 1 ? '' : bairros}
+                        disabled={bairrosAuto || locais.length > 1}
+                        onChange={e => setBairros(e.target.value)}
+                        className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800 disabled:opacity-50"
+                      />
+                    </div>
+                    <div className="relative w-36" title="Quantidade de empresas por cidade">
+                      <Users className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="Vol."
+                        value={volume}
+                        onChange={e => setVolume(Number(e.target.value))}
+                        className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800"
+                      />
+                      <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-400 pointer-events-none">/cidade</span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-1 pt-1">
+                    <label className="flex items-center gap-2 cursor-pointer select-none" title="Modo detalhado clica em cada card para buscar mais dados (mais lento)">
+                      <input type="checkbox" checked={modoDetalhado} onChange={e => setModoDetalhado(e.target.checked)} className="w-4 h-4 rounded border-slate-300 text-accent focus:ring-accent/30" />
+                      <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Detalhado</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer select-none" title="Percorre os bairros de cada cidade (lista do IBGE), do mais populoso ao menos, até chegar ao volume pedido por cidade. Use para passar do limite de cerca de 50 resultados por busca do Maps.">
+                      <input type="checkbox" checked={bairrosAuto} onChange={e => { setBairrosAuto(e.target.checked); if (e.target.checked) setBairros(''); }} className="w-4 h-4 rounded border-slate-300 text-accent focus:ring-accent/30" />
+                      <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Dividir por bairros</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer select-none" title="Não repete cidades que já têm leads deste nicho no banco. Use para continuar uma fila que parou.">
+                      <input type="checkbox" checked={pularFeitas} onChange={e => setPularFeitas(e.target.checked)} className="w-4 h-4 rounded border-slate-300 text-accent focus:ring-accent/30" />
+                      <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Pular cidades já feitas</span>
+                    </label>
+                    {locais.length > 1 && (
+                      <label className="flex items-center gap-2 select-none" title="Intervalo entre uma cidade e outra, para o Google não estranhar">
+                        <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Pausa entre cidades</span>
+                        <select value={pausa} onChange={e => setPausa(Number(e.target.value))} className="text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg px-2 py-1 outline-none focus:border-accent/40">
+                          <option value={15}>15 s</option>
+                          <option value={30}>30 s</option>
+                          <option value={60}>1 min</option>
+                          <option value={120}>2 min</option>
+                          <option value={300}>5 min</option>
+                        </select>
+                      </label>
+                    )}
+                  </div>
                 </div>
-                <div className="relative flex-1 min-w-[200px]">
-                  <MapPin className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input
-                    placeholder="Cidades (separadas por vírgula)"
-                    value={cidade}
-                    onChange={e => setCidade(e.target.value)}
-                    className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800"
-                  />
-                </div>
-                <div className="relative flex-1 min-w-[200px]">
-                  <MapPin className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 opacity-50" />
-                  <input
-                    placeholder="Bairros (Opcionais, separados por vírgula)"
-                    value={bairros}
-                    disabled={bairrosAuto}
-                    onChange={e => setBairros(e.target.value)}
-                    className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800"
-                  />
-                </div>
-                <div className="relative w-24">
-                  <Globe className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input
-                    placeholder="UF"
-                    maxLength={2}
-                    value={estado}
-                    onChange={e => setEstado(e.target.value.toUpperCase())}
-                    className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800 text-center"
-                  />
-                </div>
-                <div className="relative w-32">
-                  <Users className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input
-                    type="number"
-                    placeholder="Vol."
-                    value={volume}
-                    onChange={e => setVolume(Number(e.target.value))}
-                    className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800"
-                  />
-                </div>
+                <CitySelector value={locais} onChange={setLocais} />
               </div>
-              <label className="flex items-center gap-2 cursor-pointer select-none" title="Modo detalhado clica em cada card para buscar mais dados (mais lento)">
-                <input
-                  type="checkbox"
-                  checked={modoDetalhado}
-                  onChange={e => setModoDetalhado(e.target.checked)}
-                  className="w-4 h-4 rounded border-slate-300 text-accent focus:ring-accent/30"
-                />
-                <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Detalhado</span>
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer select-none" title="Percorre os bairros da cidade (lista do IBGE), do mais populoso ao menos, até chegar ao volume pedido por cidade. Use para passar do limite de cerca de 50 resultados por busca do Maps.">
-                <input
-                  type="checkbox"
-                  checked={bairrosAuto}
-                  onChange={e => { setBairrosAuto(e.target.checked); if (e.target.checked) setBairros(''); }}
-                  className="w-4 h-4 rounded border-slate-300 text-accent focus:ring-accent/30"
-                />
-                <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Dividir por bairros</span>
-              </label>
+              <div className="flex flex-wrap gap-2 pt-1 border-t border-slate-100">
               <button
                 onClick={startFullFlow}
                 disabled={status === 'running'}
@@ -505,6 +521,7 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
                 <Zap className="w-5 h-5 fill-current" />
                 <span className="ml-1 tracking-tight">IA ENRIQUECER</span>
               </button>
+              </div>
             </div>
           ) : (
             <div className="card-base mb-10 p-2 flex flex-wrap gap-2 items-center bg-blue-50/50 border-blue-100">
