@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Search, MapPin, Download, AlertCircle, Loader2, Target, Zap, Activity, User, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Users, Tag, Globe, CheckCircle, Database, ListChecks, MessageSquare, CalendarClock, XCircle, LogOut } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import axios from 'axios';
-import { API_BASE, downloadCSV, errorMessage, formatCnpj, formatDay, formatPhone, hasComplaint, isSameLead, known, loadTemplates, phoneDigits, saveTemplates, whatsappLink } from './lead';
+import { API_BASE, downloadExcel, errorMessage, formatCnpj, formatDay, formatPhone, hasComplaint, isSameLead, known, loadTemplates, phoneDigits, saveTemplates, whatsappLink } from './lead';
 import type { Lead, Templates } from './lead';
 import ContactPanel from './ContactPanel';
 import MessagesView from './MessagesView';
@@ -219,11 +219,18 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
   const totalPages = Math.ceil(filteredLeads.length / ITEMS_PER_PAGE) || 1;
   const paginatedLeads = filteredLeads.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
 
-  const exportToCSV = async () => {
+  const exportToExcel = async () => {
     // Se estiver no dashboard só com extrações temporárias, usa o leads do state
     if (activeView === 'dashboard') {
       if (leads.length === 0) return;
-      downloadCSV(leads, nicho);
+      try {
+        setIsExporting(true);
+        await downloadExcel(leads, nicho);
+      } catch (e) {
+        setError(errorMessage(e, 'Não foi possível gerar a planilha.'));
+      } finally {
+        setIsExporting(false);
+      }
       return;
     }
 
@@ -234,7 +241,7 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
         params: historyParams()
       });
       if (res.data && res.data.length > 0) {
-        downloadCSV(res.data, onlyReturns ? 'retornos' : nicho);
+        await downloadExcel(res.data, onlyReturns ? 'retornos' : nicho);
       } else {
         setError("Nenhum dado encontrado para exportação no banco de dados.");
       }
@@ -322,12 +329,12 @@ export default function App({ usuario = null, onLogout }: { usuario?: string | n
 
           <div className="flex items-center gap-4">
             <button
-              onClick={exportToCSV}
+              onClick={exportToExcel}
               className="btn-secondary px-4 py-2 text-xs flex items-center gap-2"
-              disabled={activeView === 'dashboard' ? leads.length === 0 : isExporting}
+              disabled={isExporting || (activeView === 'dashboard' && leads.length === 0)}
             >
               {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-              {isExporting ? "Gerando..." : "Exportar"}
+              {isExporting ? "Gerando..." : "Exportar Excel"}
             </button>
             {activeView === 'dashboard' && (
               <button

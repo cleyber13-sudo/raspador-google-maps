@@ -6,11 +6,12 @@ import re
 import threading
 from datetime import date, datetime, timezone
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 from flask_cors import CORS
 
 import database as db
 from auth import init_auth
+from planilha import gerar_xlsx
 import supabase_client as supa
 from scoring import score_lead
 from utils import normalize_lead
@@ -128,6 +129,19 @@ def get_leads():
 @app.route('/api/export', methods=['GET'])
 def export_leads():
     return _leads_response(50000)
+
+
+@app.route('/api/planilha', methods=['POST'])
+def planilha():
+    """Recebe colunas e linhas já prontas e devolve o arquivo .xlsx."""
+    body = request.get_json(silent=True) or {}
+    colunas, linhas = body.get("colunas"), body.get("linhas")
+    if not isinstance(colunas, list) or not isinstance(linhas, list):
+        return jsonify({"error": "Envie colunas e linhas"}), 400
+    nome = re.sub(r'[^\w\-]+', '_', str(body.get("nome") or "export"), flags=re.ASCII).strip('_') or "export"
+    arquivo = gerar_xlsx(colunas, linhas, titulo="Leads")
+    return Response(arquivo, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="leads_{nome}.xlsx"'})
 
 
 def _update_lead(body, changes):

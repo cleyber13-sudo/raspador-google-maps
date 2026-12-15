@@ -119,14 +119,8 @@ export const whatsappLink = (lead: Lead, templates: Templates): string => {
 
 // --- Planilha ---
 
-const csvCell = (value: unknown): string => {
-  const text = String(value ?? '');
-  // O Excel executa células que começam com estes sinais; os dados vêm de terceiros
-  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
-  return `"${safe.replace(/"/g, '""')}"`;
-};
-
-export const downloadCSV = (leads: Lead[], name: string) => {
+/** Gera a planilha Excel (.xlsx) no servidor, com as mesmas colunas da tela. */
+export const downloadExcel = async (leads: Lead[], name: string) => {
   const columns: [string, (l: Lead) => unknown][] = [
     ['Pontuação', l => l._pontuacao], ['Motivos', l => l._motivos?.join('; ')], ['Empresa', l => l.empresa], ['Telefone', l => formatPhone(l.telefone)],
     ['Tipo', l => l.tipo_tel], ['Cidade', l => l.cidade], ['Estado', l => l.estado], ['Endereço', l => l.endereco],
@@ -137,11 +131,16 @@ export const downloadCSV = (leads: Lead[], name: string) => {
     ['Último Contato', l => l.ultimo_contato && new Date(l.ultimo_contato).toLocaleDateString('pt-BR')],
     ['Próximo Contato', l => l.proximo_contato && formatDay(l.proximo_contato)], ['Anotações', l => l.anotacoes],
   ];
-  const rows = [columns.map(([title]) => csvCell(title)), ...leads.map(l => columns.map(([, get]) => csvCell(get(l))))];
-  const blob = new Blob([`\uFEFF${rows.map(r => r.join(',')).join('\n')}`], { type: 'text/csv;charset=utf-8;' });
+  const value = (v: unknown) => (v === undefined || v === null ? '' : v);
+  const res = await axios.post(`${API_BASE}/planilha`, {
+    nome: name,
+    colunas: columns.map(([title]) => title),
+    linhas: leads.map(l => columns.map(([, get]) => value(get(l)))),
+  }, { responseType: 'blob' });
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob);
-  link.setAttribute('download', `leads_${name.replace(/\s+/g, '_') || 'export'}.csv`);
+  link.href = URL.createObjectURL(res.data);
+  const day = new Date().toLocaleDateString('pt-BR').split('/').reverse().join('-');
+  link.setAttribute('download', `leads_${name.trim().replace(/\s+/g, '_') || 'export'}_${day}.xlsx`);
   link.click();
   URL.revokeObjectURL(link.href);
 };
