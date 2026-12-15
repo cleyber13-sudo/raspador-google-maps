@@ -116,3 +116,13 @@ class SitePeloChrome(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VerificacaoAntiRoboTest(unittest.TestCase):
+    """Página de verificação (ex.: Cloudflare) não é o site: não pode gerar diagnóstico."""
+
+    def test_reconhece_verificacao(self):
+        from website import is_bot_challenge
+        self.assertTrue(is_bot_challenge('<html><head><title>Just a moment...</title></head>'))
+        self.assertTrue(is_bot_challenge('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js">'))
+        self.assertFalse(is_bot_challenge('<html><title>Clínica Sorriso</title><a href="https://wa.me/5585999990000">'))
