@@ -26,6 +26,16 @@ return [...document.querySelectorAll("div[role='feed'] div[role='article']")].ma
 }));
 """
 
+# Botão "Aceitar tudo" da tela de cookies do Google (o 1º formulário aceita; o 2º recusa)
+_CONSENT_JS = """
+const b = [...document.querySelectorAll("button, input[type=submit]")].find(e =>
+    /^(aceitar tudo|accept all|tout accepter|alle akzeptieren|acepto todo|aceptar todo)$/i
+        .test((e.innerText || e.value || e.getAttribute('aria-label') || '').trim()));
+if (!b) return false;
+b.click();
+return true;
+"""
+
 _PANEL_JS = r"""
 const main = [...document.querySelectorAll("div[role='main']")]
     .filter(m => m.querySelector('[data-item-id]')).pop();
@@ -194,7 +204,10 @@ class GoogleMapsScraper:
 
     def _check_blocked(self):
         url = self.driver.current_url
-        if "/sorry/" in url or "consent.google" in url:
+        if "consent.google" in url:
+            raise MapsPageError("O Google mostrou a tela de cookies e não consegui aceitá-la. "
+                                "A página pode ter mudado: o raspador precisa ser atualizado (_CONSENT_JS em main.py).")
+        if "/sorry/" in url:
             raise MapsPageError("O Google pediu uma verificação e bloqueou a busca. "
                                 "Espere algumas horas antes de tentar de novo.")
 
@@ -212,9 +225,21 @@ class GoogleMapsScraper:
             panel = self._panel() or panel
         return panel
 
+    def _accept_consent(self) -> bool:
+        """Aceita a tela de cookies que o Google mostra a quem acessa da Europa (ex.: VPS na França)."""
+        if "consent.google" not in self.driver.current_url:
+            return False
+        clicked = self.driver.execute_script(_CONSENT_JS)
+        if clicked:
+            self._wait_for(lambda: "consent.google" not in self.driver.current_url, 10)
+        return bool(clicked)
+
     def _open_search(self, query):
         """Abre a busca e devolve os primeiros cartões ([] = nenhum resultado de verdade)."""
-        self.driver.get(f"https://www.google.com.br/maps/search/{quote(query)}?hl=pt-BR")
+        url = f"https://www.google.com.br/maps/search/{quote(query)}?hl=pt-BR"
+        self.driver.get(url)
+        if self._accept_consent() and "/maps/" not in self.driver.current_url:
+            self.driver.get(url)
         cards = self._wait_for(lambda: self._cards() or self._panel(), 15)
         self._check_blocked()
         if isinstance(cards, dict):  # só um resultado: o Maps abre direto a empresa

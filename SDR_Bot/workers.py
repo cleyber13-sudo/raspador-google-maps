@@ -1,6 +1,7 @@
 """Worker de background: tira tarefas da fila, executa e registra o resultado."""
 
 import functools
+import random
 import time
 
 import database as db
@@ -19,34 +20,68 @@ def _split(text) -> list[str]:
     return [t.strip() for t in (text or '').split(',') if t.strip()]
 
 
+def _locais(payload: dict) -> list[tuple[str, str]]:
+    """Lista de (cidade, UF). Aceita a lista nova (`locais`) e o formato antigo (cidade + estado)."""
+    if payload.get('locais'):
+        locais = [(str(l.get('cidade') or '').strip(), str(l.get('uf') or l.get('estado') or '').strip().upper())
+                  for l in payload['locais'] if isinstance(l, dict)]
+        return list(dict.fromkeys((c, uf) for c, uf in locais if c))
+    estado = str(payload.get('estado') or '').strip().upper()
+    return [(c, estado) for c in _split(payload.get('cidade'))]
+
+
+def _pause(task_id: int, seconds: float, progress: float, message: str):
+    """Espera em passos de 1s: o botão Cancelar continua funcionando durante a pausa."""
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        db.report_progress(task_id, progress, f"{message} ({int(left // 60)}min{int(left % 60):02d}s)")
+        time.sleep(min(1, left))
+
+
 def _scrape(task_id: int, payload: dict, collected: list, progress_span: int = 100,
             detailed: bool = False) -> list[str]:
-    """Varre o Maps, salvando a cada busca, e acrescenta os leads em `collected`.
+    """Varre o Maps cidade por cidade, salvando a cada busca, e acrescenta os leads em `collected`.
 
     Retorna avisos para o usuário. `progress_span` é a fatia da barra que cabe à varredura.
     """
-    nicho, estado = payload.get('nicho') or '', payload.get('estado') or ''
+    nicho = (payload.get('nicho') or '').strip()
     volume = max(1, int(payload.get('volume') or 20))
     modo_rapido = payload.get('modo_rapido', True) and not detailed
-    auto = payload.get('bairros_auto') and not _split(payload.get('bairros'))
-    cidades = _split(payload.get('cidade'))
-    if not cidades or not nicho.strip():
+    locais = _locais(payload)
+    if not locais or not nicho:
         raise ValueError("Informe o nicho e pelo menos uma cidade.")
+    # Bairros digitados só fazem sentido para uma cidade
+    manual = _split(payload.get('bairros')) if len(locais) == 1 else []
+    auto = payload.get('bairros_auto') and not manual
+    pausa = max(0.0, float(payload.get('pausa', 30 if len(locais) > 1 else 0)))
+    espera_bloqueio = float(payload.get('espera_bloqueio', 20 * 60))
 
-    seen, warnings = set(), []
+    seen, warnings, skipped, done_cities = set(), [], [], []
     failures, in_a_row, unsaved, without_phone, closed = 0, 0, 0, 0, 0
 
     with GoogleMapsScraper() as bot:
-        for city_idx, cidade in enumerate(cidades):
+        for city_idx, (cidade, estado) in enumerate(locais):
+            nome = f"{cidade}-{estado}" if estado else cidade
+            prefix = f"[{city_idx + 1}/{len(locais)}] {nome}" if len(locais) > 1 else nome
+            city_progress = city_idx / len(locais) * progress_span
+
+            if payload.get('pular_feitas') and supa.has_leads(nicho, cidade, estado):
+                skipped.append(nome)
+                continue
+            if done_cities and pausa:  # intervalo entre cidades, para o Google não estranhar
+                _pause(task_id, pausa * random.uniform(1, 1.5), city_progress, f"{prefix}: pausa antes da próxima cidade")
+
             if auto:
-                db.report_progress(task_id, city_idx / len(cidades) * progress_span,
-                                   f"Buscando a lista de bairros de {cidade}...")
-                bairros = list_bairros(cidade, estado)
-                if not bairros:
-                    bairros = ("",)
-                    warnings.append(f"O IBGE não tem a lista de bairros de {cidade}; busquei a cidade toda.")
+                db.report_progress(task_id, city_progress, f"{prefix}: buscando a lista de bairros...")
+                try:
+                    bairros = list_bairros(cidade, estado) or ("",)
+                except ValueError as e:
+                    warnings.append(str(e))
+                    continue
+                if bairros == ("",):
+                    warnings.append(f"O IBGE não tem a lista de bairros de {nome}; busquei a cidade toda.")
             else:
-                bairros = _split(payload.get('bairros')) or [""]
+                bairros = manual or [""]
             city_total = 0
 
             for idx, bairro in enumerate(bairros):
@@ -58,40 +93,64 @@ def _scrape(task_id: int, payload: dict, collected: list, progress_span: int = 1
 
                 def report(fraction, message):
                     part = city_total / volume if auto else (idx + fraction) / len(bairros)
-                    db.report_progress(task_id, (city_idx + min(part, 1)) / len(cidades) * progress_span,
-                                       f"{local}: {message} ({len(collected)} leads até agora)")
+                    db.report_progress(task_id, (city_idx + min(part, 1)) / len(locais) * progress_span,
+                                       f"{prefix}{' · ' + bairro if bairro else ''}: {message} "
+                                       f"({len(collected)} leads até agora)")
 
-                try:
-                    found = bot.run(
-                        f"{nicho} em {local} {estado}", max_leads=wanted, seen=seen,
+                def search():
+                    return bot.run(
+                        f"{nicho} em {local} {estado}".strip(), max_leads=wanted, seen=seen,
                         scroll_delay=payload.get('delay', 2.0), modo_rapido=modo_rapido,
                         on_scroll=lambda done, total: report(0.2 * done / total, f"procurando {done}/{total}"),
                         on_detail=lambda done, total: report(0.2 + 0.8 * done / total,
                                                              f"abrindo empresa {done + 1}/{total}"))
+
+                try:
+                    try:
+                        found = search()
+                    except MapsPageError:
+                        if len(locais) == 1 or not espera_bloqueio:
+                            raise
+                        # Numa fila longa, um bloqueio passageiro não pode perder o resto: espera e tenta de novo
+                        _pause(task_id, espera_bloqueio, city_progress,
+                               f"{prefix}: o Google pediu uma pausa, tentando de novo em")
+                        found = search()
                     in_a_row = 0
-                except (db.TaskCancelled, MapsPageError):
+                except db.TaskCancelled:
                     raise
-                except Exception as e:  # um bairro com problema não derruba os outros
-                    print(f"[AVISO] Busca em {local} falhou: {e}")
+                except MapsPageError as e:
+                    if len(locais) == 1:
+                        raise
+                    restantes = [f"{c}-{uf}" if uf else c for c, uf in locais[city_idx:]]
+                    raise MapsPageError(f"{e} Parei em {nome}. Concluídas: {len(done_cities)}. "
+                                        f"Faltam {len(restantes)}: {', '.join(restantes)}. "
+                                        "Para continuar depois, use \"Pular cidades já feitas\".") from e
+                except Exception as e:  # uma busca com problema não derruba as outras
+                    print(f"[AVISO] Busca em {local}/{estado} falhou: {e}")
                     failures, in_a_row = failures + 1, in_a_row + 1
-                    if in_a_row >= _MAX_FAILURES_IN_A_ROW or len(cidades) * len(bairros) == 1:
+                    if in_a_row >= _MAX_FAILURES_IN_A_ROW or len(locais) * len(bairros) == 1:
                         raise
                     continue
 
                 closed += len(bot.closed)
                 supa.mark_closed(bot.closed)
-                leads = [normalize_lead({"cidade": cidade.title(), "estado": estado.upper(), **lead,
+                leads = [normalize_lead({"cidade": cidade, "estado": estado, **lead,
                                          "nicho": nicho.title()}) for lead in found]
                 phones = {l["telefone"] for l in leads if is_valid_phone(l["telefone"])}
                 without_phone += sum(not is_valid_phone(l["telefone"]) for l in leads)
                 unsaved += len(phones) - (supa.upsert_leads(leads) if phones else 0)
                 collected.extend(leads)
                 city_total += len(leads)
+            done_cities.append(nome)
 
     if failures:
-        if not collected:
+        if not collected and not skipped:
             raise RuntimeError("Nenhuma busca funcionou.")
         warnings.append(f"{failures} busca(s) falharam.")
+    if len(locais) > 1:
+        warnings.insert(0, f"{len(done_cities)} de {len(locais)} cidades varridas.")
+    if skipped:
+        warnings.append(f"{len(skipped)} cidade(s) puladas por já terem leads deste nicho: {', '.join(skipped)}.")
     if unsaved:
         warnings.append(f"Atenção: {unsaved} lead(s) não foram salvos no banco.")
     if closed:

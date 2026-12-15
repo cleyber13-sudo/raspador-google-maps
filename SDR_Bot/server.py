@@ -6,10 +6,12 @@ import re
 import threading
 from datetime import date, datetime, timezone
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 from flask_cors import CORS
 
 import database as db
+from auth import init_auth
+from planilha import gerar_xlsx
 import supabase_client as supa
 from scoring import score_lead
 from utils import normalize_lead
@@ -19,6 +21,7 @@ print = functools.partial(print, flush=True)
 
 app = Flask(__name__)
 CORS(app)
+init_auth(app)
 
 _NEEDS_SQL = "Falta criar as colunas novas no banco: rode no Supabase os arquivos da pasta sql."
 
@@ -128,8 +131,21 @@ def export_leads():
     return _leads_response(50000)
 
 
+@app.route('/api/planilha', methods=['POST'])
+def planilha():
+    """Recebe colunas e linhas já prontas e devolve o arquivo .xlsx."""
+    body = request.get_json(silent=True) or {}
+    colunas, linhas = body.get("colunas"), body.get("linhas")
+    if not isinstance(colunas, list) or not isinstance(linhas, list):
+        return jsonify({"error": "Envie colunas e linhas"}), 400
+    nome = re.sub(r'[^\w\-]+', '_', str(body.get("nome") or "export"), flags=re.ASCII).strip('_') or "export"
+    arquivo = gerar_xlsx(colunas, linhas, titulo="Leads")
+    return Response(arquivo, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="leads_{nome}.xlsx"'})
+
+
 def _update_lead(body, changes):
-    updated = supa.update("leads", changes, {"empresa": body['empresa'], "telefone": body.get('telefone')})
+    updated = supa.update(supa.LEADS_TABLE, changes, {"empresa": body['empresa'], "telefone": body.get('telefone')})
     if updated is None:
         return jsonify({"error": "Falha ao gravar no banco"}), 500
     if updated == 0:
@@ -174,4 +190,6 @@ def update_lead_contact():
 if __name__ == '__main__':
     start_worker()
     # use_reloader=False: o recarregamento abre um 2º processo, com um 2º worker
-    app.run(debug=os.getenv("FLASK_DEBUG") == "1", use_reloader=False, port=5000)
+    # HOST/PORT: na VPS o Flask fica só em 127.0.0.1 e o nginx o publica com senha
+    app.run(debug=os.getenv("FLASK_DEBUG") == "1", use_reloader=False,
+            host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "5000")))

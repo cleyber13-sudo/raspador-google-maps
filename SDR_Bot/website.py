@@ -67,6 +67,19 @@ def extract_contacts(html: str, url: str) -> dict:
     return {k: v for k, v in found.items() if v}
 
 
+# Página de verificação anti-robô (Cloudflare e parecidos) no lugar do site: não é o conteúdo dele
+_BOT_CHALLENGE = re.compile(r'challenges\.cloudflare\.com|cf-chl-|<title>\s*(just a moment|um momento|'
+                            r'attention required! \| cloudflare|checking your browser)', re.I)
+
+
+def is_bot_challenge(html: str) -> bool:
+    return bool(_BOT_CHALLENGE.search(html[:50000]))
+
+
+class SiteBlocked(Exception):
+    """O site mostrou uma verificação anti-robô: não deu para ver o conteúdo dele."""
+
+
 class SiteError(Exception):
     def __init__(self, status: int):
         super().__init__(f"erro {status}")
@@ -78,6 +91,8 @@ def _download(url: str) -> tuple[str, str] | None:
     check_public(url)
     with public_session() as session, session.get(url, timeout=10, stream=True) as res:
         if res.status_code >= 400:
+            if res.headers.get("cf-mitigated") or is_bot_challenge(res.text[:50000]):
+                raise SiteBlocked("o site exige uma verificação anti-robô")
             raise SiteError(res.status_code)
         if res.status_code != 200 or "html" not in res.headers.get("Content-Type", ""):
             return None
@@ -142,6 +157,8 @@ class SiteBrowser:
             self.close()  # pode ter travado: o próximo site abre outro
             raise
         check_public(final_url)  # o site pode ter redirecionado
+        if is_bot_challenge(html):
+            raise SiteBlocked("o site exige uma verificação anti-robô")
         return html, final_url
 
 

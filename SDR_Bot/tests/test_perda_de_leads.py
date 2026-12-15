@@ -24,6 +24,8 @@ import main  # noqa: E402
 import server  # noqa: E402
 import supabase_client as supa  # noqa: E402
 import workers  # noqa: E402
+
+server.app.config["LOGIN_OBRIGATORIO"] = False  # aqui se testa o caminho dos leads, não o login
 from utils import format_phone, is_mobile_brazil, normalize_lead, phone_variants  # noqa: E402
 
 PAYLOAD = {"nicho": "Dentista", "cidade": "Fortaleza", "estado": "CE"}
@@ -384,3 +386,28 @@ class BairrosECancelamento(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VariasCidades(unittest.TestCase):
+    """Fila de cidades: cada uma com o seu estado, pausa entre elas e cidades já feitas puladas."""
+
+    def test_cada_cidade_com_seu_estado_e_pula_as_feitas(self):
+        payload = {"nicho": "Associação Militar", "volume": 5, "pausa": 0, "pular_feitas": True,
+                   "locais": [{"cidade": "Fortaleza", "uf": "CE"}, {"cidade": "Recife", "uf": "PE"},
+                              {"cidade": "Salvador", "uf": "BA"}, {"cidade": "Recife", "uf": "PE"}]}
+        self.assertEqual(workers._locais(payload), [("Fortaleza", "CE"), ("Recife", "PE"), ("Salvador", "BA")])
+        bot = mock.MagicMock(closed=[])
+        bot.__enter__.return_value = bot
+        bot.run.return_value = []
+        with mock.patch.object(workers, "GoogleMapsScraper", return_value=bot), \
+             mock.patch.object(workers.supa, "has_leads", side_effect=lambda n, c, uf: c == "Fortaleza"), \
+             mock.patch.object(workers.supa, "mark_closed"), mock.patch.object(workers.db, "report_progress"):
+            avisos = workers._scrape(1, payload, [])
+        buscas = [c.args[0] for c in bot.run.call_args_list]
+        self.assertEqual(buscas, ["Associação Militar em Recife PE", "Associação Militar em Salvador BA"])
+        self.assertIn("2 de 3 cidades varridas.", avisos)
+        self.assertTrue(any("Fortaleza-CE" in a for a in avisos))
+
+    def test_formato_antigo_continua_valendo(self):
+        self.assertEqual(workers._locais({"cidade": "Fortaleza, Caucaia", "estado": "ce"}),
+                         [("Fortaleza", "CE"), ("Caucaia", "CE")])
