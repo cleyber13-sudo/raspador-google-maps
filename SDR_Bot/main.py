@@ -40,6 +40,7 @@ return {
     avaliacoes: [...main.querySelectorAll("[role='img'][aria-label]")]
         .map(e => e.getAttribute('aria-label').match(/^([\d.]+) avalia/)?.[1]).find(Boolean) || '',
     // Só nota e texto: o nome de quem avaliou não interessa e é dado pessoal
+    linhas: main.innerText.split('\n').slice(0, 60),
     comentarios: [...main.querySelectorAll('[data-review-id]')]
         .filter(e => !e.parentElement.closest('[data-review-id]')).map(e => ({
             nota: e.querySelector("[role='img'][aria-label*='estrela']")?.getAttribute('aria-label') || '',
@@ -54,6 +55,12 @@ _LIST_ENDED_JS = ("return /final da lista/i.test("
                   "document.querySelector(\"div[role='feed']\")?.innerText.slice(-300) || '');")
 
 _PHONE = re.compile(r'0[358]00[\s-]?\d{3}[\s-]?\d{4}|(?:\(?\d{2}\)?\s?)?9?\d{4}-\d{4}')
+# Linha de situação. O nome da empresa também pode conter "fechada", por isso o começo exato
+_CLOSED_LINE = re.compile(r'^(?:fechad[oa] )?(permanente|temporaria)mente(?: fechad[oa])?(?=$|\s*[·⋅])', re.I)
+FUNCIONANDO = "Funcionando"
+FECHADA_TEMPORARIAMENTE = "Fechada temporariamente"
+FECHADA_PERMANENTEMENTE = "Fechada permanentemente"
+
 _RATING = re.compile(r'(\d[.,]\d)')
 _RATING_LINE = re.compile(r'^(\d[.,]\d)(?:\s*\(([\d.]+)\))?$')
 
@@ -79,6 +86,14 @@ def _apply_link(lead: dict, href: str):
         lead["telefone"] = value
 
 
+def status_from_lines(lines) -> str:
+    for line in lines:
+        match = _CLOSED_LINE.match(line.strip())
+        if match:
+            return FECHADA_PERMANENTEMENTE if match.group(1).lower() == "permanente" else FECHADA_TEMPORARIAMENTE
+    return FUNCIONANDO
+
+
 def parse_card(card: dict) -> dict | None:
     """Transforma um cartão da lista em lead."""
     lines = [_without_icons(l) for l in card["texto"].split("\n")]
@@ -90,6 +105,8 @@ def parse_card(card: dict) -> dict | None:
     lead = dict.fromkeys(("telefone", "nota_google", "avaliacoes_google", "categoria_google",
                           "endereco", "website", "instagram"), NAO_IDENTIFICADO)
     lead["empresa"] = nome
+    if card["texto"]:
+        lead["situacao_google"] = status_from_lines(l for l in lines if l != nome)
 
     rating = _RATING.search(card.get("nota", ""))
     if rating:
@@ -129,6 +146,11 @@ def apply_panel(lead: dict, panel: dict):
         lead["nota_google"] = rating.group(1)
     if panel["categoria"]:
         lead["categoria_google"] = panel["categoria"]
+    # O painel mostra "Reivindicar esta empresa" quando ninguém administra o perfil
+    lead["perfil_sem_dono"] = any(item["id"] == "merchant" for item in panel["itens"])
+    if panel.get("linhas"):
+        lead["situacao_google"] = status_from_lines(
+            l for l in map(_without_icons, panel["linhas"]) if l != lead["empresa"])
     if panel.get("avaliacoes"):
         lead["avaliacoes_google"] = panel["avaliacoes"]
     if panel.get("comentarios"):
@@ -153,6 +175,7 @@ class GoogleMapsScraper:
 
     def __init__(self, headless=None):
         self.driver = new_chrome(maps_headless() if headless is None else headless)
+        self.closed = []
 
     def __enter__(self):
         return self
@@ -207,7 +230,7 @@ class GoogleMapsScraper:
 
     def _collect(self, query, wanted, delay, seen, on_scroll):
         """Rola a lista até ter `wanted` empresas novas ou a lista acabar."""
-        found = {}
+        found, closed = {}, {}
         cards = self._open_search(query)
         stalled = 0
         while True:
@@ -216,7 +239,8 @@ class GoogleMapsScraper:
                 if lead:
                     key = lead["place_id"] or (lead["empresa"], lead["endereco"])
                     if key not in seen:
-                        found.setdefault(key, lead)
+                        is_closed = lead.get("situacao_google") == FECHADA_PERMANENTEMENTE
+                        (closed if is_closed else found).setdefault(key, lead)
             on_scroll(min(len(found), wanted), wanted)
             if len(found) >= wanted or stalled >= 4 or len(cards) < 2:
                 break
@@ -232,11 +256,17 @@ class GoogleMapsScraper:
             stalled = 0 if len(cards) > before else stalled + 1
         selected = dict(list(found.items())[:wanted])
         seen.update(selected)
+        seen.update(closed)
+        self.closed.extend(closed.values())
         return list(selected.values())
 
     def run(self, query, max_leads=20, scroll_delay=2, modo_rapido=True, seen=None,
             on_scroll=lambda done, total: None, on_detail=lambda done, total: None):
-        """Faz uma busca. `seen` guarda os locais já vistos em buscas anteriores."""
+        """Faz uma busca. `seen` guarda os locais já vistos em buscas anteriores.
+
+        As que fecharam de vez não são devolvidas: ficam em `self.closed`.
+        """
+        self.closed = []
         leads = self._collect(query, max_leads, scroll_delay, set() if seen is None else seen, on_scroll)
 
         # No modo rápido, só abre o painel de quem ficou sem telefone
@@ -259,7 +289,8 @@ class GoogleMapsScraper:
         if len(to_open) >= 5 and unreadable == len(to_open):
             raise MapsPageError("Não consegui ler o painel de nenhuma empresa: o Google Maps "
                                 "pode ter mudado (seletores em main.py).")
-        return leads
+        self.closed += [l for l in leads if l.get("situacao_google") == FECHADA_PERMANENTEMENTE]
+        return [l for l in leads if l.get("situacao_google") != FECHADA_PERMANENTEMENTE]
 
 
 if __name__ == "__main__":

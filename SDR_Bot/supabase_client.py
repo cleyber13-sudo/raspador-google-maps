@@ -47,10 +47,11 @@ def _request(method, url, max_attempts=3, **kwargs):
     return res
 
 
-# Colunas criadas por sql/001_melhorias.sql. Enquanto o usuário não rodar o arquivo, elas
+# Colunas criadas pelos arquivos da pasta sql. Enquanto o usuário não rodar, elas
 # ficam de fora das gravações: uma coluna inexistente faria o Supabase recusar o lead inteiro.
 NEW_COLUMNS = ("place_id", "maps_url", "endereco", "cnpj", "razao_social", "data_abertura",
-               "ultimo_contato", "proximo_contato", "anotacoes")
+               "ultimo_contato", "proximo_contato", "anotacoes",
+               "perfil_sem_dono", "situacao_google", "diagnostico_site")
 _missing = {"columns": frozenset(NEW_COLUMNS), "checked_at": None}
 
 
@@ -73,7 +74,7 @@ def missing_columns() -> frozenset:
         print(f"AVISO: Não consegui conferir as colunas do banco: {e}")
         return _missing["columns"]
     if missing:
-        print(f"AVISO: Rode sql/001_melhorias.sql no Supabase. Colunas ausentes: {', '.join(missing)}")
+        print(f"AVISO: Rode no Supabase os arquivos da pasta sql. Colunas ausentes: {', '.join(missing)}")
     _missing.update(columns=frozenset(missing), checked_at=time.monotonic())
     return _missing["columns"]
 
@@ -158,6 +159,14 @@ def upsert_leads(leads, table="leads") -> int:
 
     print(f"Supabase: {saved}/{len(by_phone)} leads salvos.")
     return saved
+
+
+def mark_closed(leads) -> int:
+    """Anota no banco as empresas já salvas que fecharam. Não cria lead novo."""
+    if {"place_id", "situacao_google"} & missing_columns():
+        return 0
+    return sum(update("leads", {"situacao_google": l["situacao_google"]}, {"place_id": l["place_id"]}) or 0
+               for l in leads if l.get("place_id"))
 
 
 def save_lead(lead, original_phone) -> bool:

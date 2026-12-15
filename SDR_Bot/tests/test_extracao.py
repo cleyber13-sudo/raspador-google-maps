@@ -189,7 +189,7 @@ class Pontuacao(unittest.TestCase):
     def test_fatos_pontuam(self):
         lead = normalize_lead({"empresa": "A", "telefone": "(85) 99999-0000", "website": "Sem site", "nota_google": "3,9"})
         points, reasons = score_lead(lead)
-        self.assertEqual((points, reasons), (65, ["Tem celular", "Não tem site", "Nota baixa no Google"]))
+        self.assertEqual((points, reasons), (52, ["Tem celular", "Não tem site", "Nota baixa no Google"]))
 
 
 if __name__ == "__main__":

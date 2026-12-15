@@ -14,7 +14,8 @@ _IG_NOT_PROFILE = {
 # Páginas de terceiros: servem de link, mas CNPJ e e-mail nelas são da plataforma
 _PLATFORMS = ("facebook.com", "linktr.ee", "doctoralia.com.br", "ifood.com.br", "google.com",
               "google.com.br", "youtube.com", "tiktok.com", "twitter.com", "x.com", "linkedin.com",
-              "bit.ly", "bio.site", "linkbio.co", "bio.link", "wa.link", "tripadvisor.com.br", "getninjas.com.br", "lnk.bio", "beacons.ai", "goo.gl")
+              "bit.ly", "bio.site", "linkbio.co", "bio.link", "wa.link", "tripadvisor.com.br", "getninjas.com.br", "lnk.bio", "beacons.ai", "goo.gl",
+              "tagme.com.br")
 
 
 def _host_in(host: str, domains) -> bool:
