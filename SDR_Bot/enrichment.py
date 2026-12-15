@@ -13,7 +13,7 @@ from utils import (SEM_SITE, normalize_lead, known_fields, is_known, is_mobile_b
                    format_phone, extract_json_from_text)
 import supabase_client as supa
 from social_scraper import SocialScraper
-from website import visit_website
+from website import SiteBrowser, visit_website
 from public_data import fetch_company
 import google_places
 
@@ -124,12 +124,12 @@ def _call_openai(prompt: str) -> list | None:
         return None
 
 
-def apply_website(lead: dict):
+def apply_website(lead: dict, browser: SiteBrowser | None = None):
     """Completa o lead com o que o site traz e, pelo CNPJ, com os sócios da empresa."""
     if not str(lead.get("website")).startswith("http"):
         return
     print(f"  [SITE] Lendo {lead['website']}")
-    found = visit_website(lead["website"])
+    found = visit_website(lead["website"], browser)
     if found.get("whatsapp"):
         apply_whatsapp(lead, found["whatsapp"], confirmed=True)
     for field in ("instagram", "email", "cnpj"):
@@ -289,6 +289,7 @@ def enrich_with_ai(leads: list, on_progress) -> tuple[list, int]:
 def find_contacts(leads: list, on_progress) -> list:
     """Busca contatos no site, na Receita e no Instagram, e salva. Retorna todos, na mesma ordem."""
     results = []
+    site_browser = SiteBrowser()
     s_scraper = SocialScraper(headless=True, user=os.getenv("INSTAGRAM_USER"),
                               password=os.getenv("INSTAGRAM_PW"))
     try:
@@ -296,7 +297,7 @@ def find_contacts(leads: list, on_progress) -> list:
             on_progress(idx / len(leads), idx + 1)
             original_phone = raw_lead.get("telefone")
             lead = normalize_lead(raw_lead)
-            apply_website(lead)
+            apply_website(lead, site_browser)
             _try_discover_instagram_from_google(lead)
             process_instagram_contact(lead, s_scraper)
             supa.save_lead(lead, original_phone)
@@ -305,5 +306,6 @@ def find_contacts(leads: list, on_progress) -> list:
             results.append(lead)
             time.sleep(1)
     finally:
+        site_browser.close()
         s_scraper.close()
     return results

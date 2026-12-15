@@ -36,7 +36,7 @@ def _scrape(task_id: int, payload: dict, collected: list, progress_span: int = 1
     seen, warnings = set(), []
     failures, in_a_row, unsaved, without_phone = 0, 0, 0, 0
 
-    with GoogleMapsScraper(headless=True) as bot:
+    with GoogleMapsScraper() as bot:
         for city_idx, cidade in enumerate(cidades):
             if auto:
                 db.report_progress(task_id, city_idx / len(cidades) * progress_span,
