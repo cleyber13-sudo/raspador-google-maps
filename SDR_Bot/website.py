@@ -5,9 +5,11 @@ import re
 import time
 from urllib.parse import unquote, urljoin, urlsplit
 
+import requests
 from bs4 import BeautifulSoup
 
 from browser import new_chrome
+from diagnosis import diagnose
 from links import instagram_profile, is_platform, whatsapp_number
 from safe_http import check_public, public_session
 
@@ -65,10 +67,18 @@ def extract_contacts(html: str, url: str) -> dict:
     return {k: v for k, v in found.items() if v}
 
 
+class SiteError(Exception):
+    def __init__(self, status: int):
+        super().__init__(f"erro {status}")
+        self.status = status
+
+
 def _download(url: str) -> tuple[str, str] | None:
     """(html, url final) ou None."""
     check_public(url)
     with public_session() as session, session.get(url, timeout=10, stream=True) as res:
+        if res.status_code >= 400:
+            raise SiteError(res.status_code)
         if res.status_code != 200 or "html" not in res.headers.get("Content-Type", ""):
             return None
         body = res.raw.read(_MAX_BYTES, decode_content=True)
@@ -97,6 +107,7 @@ class SiteBrowser:
     def __init__(self):
         self._driver = None
         self._broken = False
+        self.visible_text = ""  # da última página lida: só o que aparece na tela
 
     def close(self):
         driver, self._driver = self._driver, None
@@ -126,6 +137,7 @@ class SiteBrowser:
                 if "whatsapp" in extract_contacts(html, final_url) or time.monotonic() > deadline:
                     break
                 time.sleep(0.7)
+            self.visible_text = self._driver.execute_script("return document.body?.innerText || ''")
         except Exception:
             self.close()  # pode ter travado: o próximo site abre outro
             raise
@@ -133,32 +145,49 @@ class SiteBrowser:
         return html, final_url
 
 
-def _try_read(read, url: str) -> tuple[str, str] | None:
+def _lacks_https(url: str) -> bool:
+    """O endereço sem https só é um problema se a versão segura não existir: o Chrome a tenta primeiro."""
+    if not url.startswith("http://"):
+        return False
+    _, error = _try_read(_download, "https://" + url.removeprefix("http://"))
+    return isinstance(error, requests.ConnectionError) and not isinstance(error, requests.Timeout)
+
+
+def _try_read(read, url: str) -> tuple[tuple[str, str] | None, Exception | None]:
+    """(página, erro)."""
     try:
-        return read(url)
+        return read(url), None
     except Exception as e:
         print(f"  [AVISO] Erro ao ler o site {url}: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}")
-        return None
+        return None, e
 
 
 def visit_website(url: str, browser: SiteBrowser | None = None) -> dict:
     """Lê a página inicial e, se faltar e-mail ou CNPJ, até 2 páginas de contato/privacidade.
 
-    Com `browser`, abre também no Chrome a página em que faltou WhatsApp ou Instagram.
+    Com `browser`, abre também no Chrome a página em que faltou WhatsApp ou Instagram e
+    inclui o diagnóstico do site.
     """
-    page = _try_read(_download, url)
+    page, simple_error = _try_read(_download, url)
     found = extract_contacts(*page) if page else {}
+    browser_error, rendered = None, None
     if browser and not (page and is_platform(page[1])) and not {"whatsapp", "instagram"} <= found.keys():
-        rendered = _try_read(browser.read, url)
+        rendered, browser_error = _try_read(browser.read, url)
         if rendered:
             found = {**extract_contacts(*rendered), **found}
             page = rendered
-    if not page or is_platform(page[1]):
-        return found
-    for link in _useful_links(*page)[:2]:
-        if "email" in found and "cnpj" in found:
-            break
-        extra = _try_read(_download, link)
-        if extra:
-            found = {**extract_contacts(*extra), **found}
+    if page and not is_platform(page[1]):
+        for link in _useful_links(*page)[:2]:
+            if "email" in found and "cnpj" in found:
+                break
+            extra, _ = _try_read(_download, link)
+            if extra:
+                found = {**extract_contacts(*extra), **found}
+    # Página que só a leitura simples viu pode estar incompleta: não serve para apontar problemas
+    reliable = page and (rendered or is_platform(page[1]) or {"whatsapp", "instagram"} <= found.keys())
+    if browser and (reliable or not page):
+        result = diagnose(page, simple_error, browser_error, "whatsapp" in found,
+                          bool(page) and _lacks_https(page[1]), browser.visible_text if rendered else "")
+        if result:
+            found["diagnostico_site"] = result
     return found

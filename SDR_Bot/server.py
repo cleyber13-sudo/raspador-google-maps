@@ -20,7 +20,7 @@ print = functools.partial(print, flush=True)
 app = Flask(__name__)
 CORS(app)
 
-_NEEDS_SQL = "Falta criar as colunas novas no banco: rode o arquivo sql/001_melhorias.sql no Supabase."
+_NEEDS_SQL = "Falta criar as colunas novas no banco: rode no Supabase os arquivos da pasta sql."
 
 
 def start_worker():

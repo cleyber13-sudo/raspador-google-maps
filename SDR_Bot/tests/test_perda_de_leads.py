@@ -327,7 +327,7 @@ class BancoSemAsColunasNovas(Base):
         self.use(missing=["anotacoes"])
         res = server.app.test_client().post("/api/leads/contato", json={"empresa": "A", "anotacoes": "x"})
         self.assertEqual(res.status_code, 409)
-        self.assertIn("001_melhorias.sql", res.json["error"])
+        self.assertIn("pasta sql", res.json["error"])
 
 
 class BairrosECancelamento(Base):

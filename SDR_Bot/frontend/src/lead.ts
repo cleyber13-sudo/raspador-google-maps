@@ -26,6 +26,9 @@ export interface Lead {
   cnpj?: string;
   razao_social?: string;
   data_abertura?: string;
+  perfil_sem_dono?: boolean | null;
+  situacao_google?: string | null;
+  diagnostico_site?: string | null;
   ultimo_contato?: string | null;
   proximo_contato?: string | null;
   anotacoes?: string | null;
@@ -125,10 +128,10 @@ const csvCell = (value: unknown): string => {
 
 export const downloadCSV = (leads: Lead[], name: string) => {
   const columns: [string, (l: Lead) => unknown][] = [
-    ['Pontuação', l => l._pontuacao], ['Empresa', l => l.empresa], ['Telefone', l => formatPhone(l.telefone)],
+    ['Pontuação', l => l._pontuacao], ['Motivos', l => l._motivos?.join('; ')], ['Empresa', l => l.empresa], ['Telefone', l => formatPhone(l.telefone)],
     ['Tipo', l => l.tipo_tel], ['Cidade', l => l.cidade], ['Estado', l => l.estado], ['Endereço', l => l.endereco],
     ['Nicho', l => l.nicho], ['Website', l => l.website], ['Instagram', l => l.instagram],
-    ['Decisor', l => l.decisor], ['Email', l => l.email], ['CNPJ', l => l.cnpj && formatCnpj(l.cnpj)],
+    ['Diagnóstico do Site', l => l.diagnostico_site], ['Decisor', l => l.decisor], ['Email', l => l.email], ['CNPJ', l => l.cnpj && formatCnpj(l.cnpj)],
     ['Razão Social', l => l.razao_social], ['Nota Google', l => l.nota_google],
     ['Dores', l => (l.dores || []).join('; ')], ['Reclamacao', l => l.reclamacao], ['Status', l => l.status || 'Novo'],
     ['Último Contato', l => l.ultimo_contato && new Date(l.ultimo_contato).toLocaleDateString('pt-BR')],

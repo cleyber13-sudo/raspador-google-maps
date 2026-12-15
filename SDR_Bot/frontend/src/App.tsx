@@ -50,6 +50,7 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [sortByScore, setSortByScore] = useState(true);
   const [onlyReturns, setOnlyReturns] = useState(false);
+  const [reason, setReason] = useState('');
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<View>('dashboard');
   const [isExporting, setIsExporting] = useState(false);
@@ -200,7 +201,9 @@ export default function App() {
     window.open(`https://www.google.com/search?q=${query}`, '_blank');
   };
 
+  const reasons = [...new Set(leads.flatMap(l => l._motivos || []))].sort();
   const filteredLeads = leads.filter(lead => {
+    if (reason && !lead._motivos?.includes(reason)) return false;
     const term = searchTerm.toLowerCase().trim();
     if (!term) return true;
 
@@ -519,10 +522,19 @@ export default function App() {
             </div>
           )}
 
-          <label className="flex items-center justify-end gap-2 mb-3 cursor-pointer select-none">
-            <input type="checkbox" checked={sortByScore} onChange={e => setSortByScore(e.target.checked)} className="w-4 h-4 rounded border-slate-300" />
-            <span className="text-xs font-semibold text-slate-500">Melhores leads primeiro</span>
-          </label>
+          <div className="flex flex-wrap items-center justify-end gap-4 mb-3">
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-500">
+              Mostrar
+              <select value={reason} onChange={e => { setReason(e.target.value); setCurrentPage(1); }} className="border border-slate-200 rounded-lg px-2 py-1 bg-white">
+                <option value="">Todos</option>
+                {[...new Set([...reasons, ...(reason ? [reason] : [])])].map(r => <option key={r} value={r}>{r}</option>)}
+              </select>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" checked={sortByScore} onChange={e => setSortByScore(e.target.checked)} className="w-4 h-4 rounded border-slate-300" />
+              <span className="text-xs font-semibold text-slate-500">Melhores leads primeiro</span>
+            </label>
+          </div>
 
           <div className="card-base !p-0 overflow-hidden">
             <div className="overflow-x-auto">
@@ -562,7 +574,7 @@ export default function App() {
                               </button>
                             </td>
                             <td title={lead._motivos?.join(' · ') || 'Ainda sem informações que pontuem'}>
-                              <span className={`inline-block min-w-[2.5rem] text-center px-2 py-1 rounded-lg text-xs font-black ${(lead._pontuacao ?? 0) >= 60 ? 'bg-emerald-100 text-emerald-800' : (lead._pontuacao ?? 0) >= 35 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>
+                              <span className={`inline-block min-w-[2.5rem] text-center px-2 py-1 rounded-lg text-xs font-black ${(lead._pontuacao ?? 0) >= 50 ? 'bg-emerald-100 text-emerald-800' : (lead._pontuacao ?? 0) >= 30 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>
                                 {lead._pontuacao ?? '-'}
                               </span>
                             </td>
@@ -679,6 +691,9 @@ export default function App() {
                                           <span className="text-yellow-500 text-sm">★</span> {lead.nota_google && lead.nota_google !== "Não identificado" ? lead.nota_google : "-"}
                                           {known(lead.avaliacoes_google) && <span className="text-slate-400 font-normal">({lead.avaliacoes_google} avaliações)</span>}
                                         </p>
+                                        {lead.perfil_sem_dono && <p className="text-[11px] text-amber-700 font-semibold">Perfil sem dono no Google</p>}
+                                        {lead._motivos?.includes('Pode ser nova') && <p className="text-[11px] text-emerald-700 font-semibold">Pode ser uma empresa nova</p>}
+                                        {/^Fechada/.test(lead.situacao_google || '') && <p className="text-[11px] text-red-600 font-semibold">{lead.situacao_google}</p>}
                                         <p className="text-[11px] text-slate-500 truncate">{lead.categoria_google && lead.categoria_google !== "Não identificado" ? lead.categoria_google : "Categoria genérica"}</p>
                                       </div>
                                     </div>
@@ -688,6 +703,11 @@ export default function App() {
                                         {lead.website?.startsWith('http')
                                           ? <a href={lead.website} target="_blank" rel="noreferrer" className="text-accent font-semibold hover:underline truncate block max-w-xs">{lead.website}</a>
                                           : <p className="text-xs text-slate-400 italic">{lead.website || 'Não identificado'}</p>}
+                                        {lead.diagnostico_site && (
+                                          <ul className={`mt-1 text-[11px] ${lead._motivos?.includes('Site com problema') ? 'text-amber-700 font-semibold' : 'text-slate-500'}`}>
+                                            {lead.diagnostico_site.split('; ').map(item => <li key={item}>{item}</li>)}
+                                          </ul>
+                                        )}
                                       </div>
                                       <div>
                                         <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Endereço</h4>

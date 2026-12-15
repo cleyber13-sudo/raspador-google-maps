@@ -34,7 +34,7 @@ def _scrape(task_id: int, payload: dict, collected: list, progress_span: int = 1
         raise ValueError("Informe o nicho e pelo menos uma cidade.")
 
     seen, warnings = set(), []
-    failures, in_a_row, unsaved, without_phone = 0, 0, 0, 0
+    failures, in_a_row, unsaved, without_phone, closed = 0, 0, 0, 0, 0
 
     with GoogleMapsScraper() as bot:
         for city_idx, cidade in enumerate(cidades):
@@ -78,6 +78,8 @@ def _scrape(task_id: int, payload: dict, collected: list, progress_span: int = 1
                         raise
                     continue
 
+                closed += len(bot.closed)
+                supa.mark_closed(bot.closed)
                 leads = [normalize_lead({"cidade": cidade.title(), "estado": estado.upper(), **lead,
                                          "nicho": nicho.title()}) for lead in found]
                 phones = {l["telefone"] for l in leads if is_valid_phone(l["telefone"])}
@@ -92,6 +94,8 @@ def _scrape(task_id: int, payload: dict, collected: list, progress_span: int = 1
         warnings.append(f"{failures} busca(s) falharam.")
     if unsaved:
         warnings.append(f"Atenção: {unsaved} lead(s) não foram salvos no banco.")
+    if closed:
+        warnings.append(f"{closed} empresa(s) fechada(s) de vez foram descartadas.")
     if without_phone:
         warnings.append(f"{without_phone} empresa(s) sem telefone ficaram só nesta lista.")
     return warnings

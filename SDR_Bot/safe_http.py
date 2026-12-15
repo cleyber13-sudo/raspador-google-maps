@@ -15,10 +15,16 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 # Identificação própria: muitos sites recusam (erro 406) o "Mozilla/5.0" incompleto
 USER_AGENT = "SDRBot/1.0"
+# "Não existe", diferente de falha passageira do DNS (EAI_AGAIN)
+_NO_SUCH_HOST = (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME))
 
 
 class UnsafeAddress(Exception):
     """O endereço não é de um site público."""
+
+    def __init__(self, message, not_found=False):
+        super().__init__(message)
+        self.not_found = not_found  # o domínio não existe
 
 
 def _is_public(ip: str) -> bool:
@@ -36,7 +42,8 @@ def check_public(url: str):
     try:
         found = socket.getaddrinfo(parts.hostname, None, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError) as e:
-        raise UnsafeAddress(f"Site não encontrado: {parts.hostname}") from e
+        raise UnsafeAddress(f"Site não encontrado: {parts.hostname}",
+                            not_found=getattr(e, "errno", None) in _NO_SUCH_HOST) from e
     if not all(_is_public(info[4][0]) for info in found):
         raise UnsafeAddress(f"Endereço de rede interna recusado: {parts.hostname}")
 

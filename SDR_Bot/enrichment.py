@@ -74,6 +74,8 @@ def _build_enrich_prompt(batch: list) -> str:
             "ramo": lead["categoria_google"] if is_known(lead, "categoria_google") else lead.get("nicho"),
             "nota_google": lead.get("nota_google"),
             "site": "não tem" if website == SEM_SITE else "tem" if str(website).startswith("http") else "não sabemos",
+            "problemas_do_site": lead.get("diagnostico_site") or "não sabemos",
+            "perfil_no_google": {True: "sem dono", False: "com dono"}.get(lead.get("perfil_sem_dono"), "não sabemos"),
             "instagram": "tem" if is_known(lead, "instagram") else "não sabemos",
             "avaliacoes": [str(r)[:500] for r in lead.get("reviews") or []],
         })
@@ -132,6 +134,8 @@ def apply_website(lead: dict, browser: SiteBrowser | None = None):
     found = visit_website(lead["website"], browser)
     if found.get("whatsapp"):
         apply_whatsapp(lead, found["whatsapp"], confirmed=True)
+    if found.get("diagnostico_site"):
+        lead["diagnostico_site"] = found["diagnostico_site"]
     for field in ("instagram", "email", "cnpj"):
         if found.get(field) and not is_known(lead, field):
             lead[field] = found[field]
