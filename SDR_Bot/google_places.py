@@ -1,7 +1,7 @@
 """Avaliações pela API oficial do Google (opcional, cobrada pelo Google).
 
-Sem login, o site do Maps não mostra mais comentários nem o número de avaliações.
-Só é usada se GOOGLE_PLACES_API_KEY estiver no .env.
+Com o Chrome com janela, o próprio Maps já traz o total e 3 comentários (main.py).
+Esta API só é chamada para quem ficou sem comentários, e se GOOGLE_PLACES_API_KEY estiver no .env.
 """
 
 import functools

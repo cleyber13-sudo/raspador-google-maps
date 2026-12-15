@@ -97,6 +97,21 @@ class Busca(unittest.TestCase):
         bot.driver.get.assert_any_call(cards[1]["links"][0])
         self.assertNotIn(mock.call(cards[0]["links"][0]), bot.driver.get.call_args_list)
 
+    def test_lista_travada_volta_a_carregar(self):
+        bot = self.scraper([self.named(1, 2)])
+        state = {"subiu": False, "cards": self.named(1, 2)}
+
+        def script(code):
+            if "scrollTop -=" in code:
+                state["subiu"] = True
+            elif "f.scrollTop" in code and state["subiu"]:
+                state["cards"] = self.named(1, 2, 3, 4)
+            return ""
+        bot.driver.execute_script.side_effect = script
+        bot._cards = lambda: state["cards"]
+        with mock.patch("time.sleep"):
+            self.assertEqual(len(bot.run("q", max_leads=4)), 4)
+
     def test_sem_resultado_e_diferente_de_pagina_mudada(self):
         self.assertEqual(self.scraper([[]], text="O Google Maps não encontrou x").run("q"), [])
         with self.assertRaisesRegex(MapsPageError, "mudado"):

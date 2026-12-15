@@ -5,11 +5,7 @@ import re
 import time
 from urllib.parse import quote
 
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
-from webdriver_manager.chrome import ChromeDriverManager
-
+from browser import maps_headless, new_chrome
 from links import classify_link
 from utils import NAO_IDENTIFICADO, SEM_SITE, is_valid_phone
 
@@ -30,7 +26,7 @@ return [...document.querySelectorAll("div[role='feed'] div[role='article']")].ma
 }));
 """
 
-_PANEL_JS = """
+_PANEL_JS = r"""
 const main = [...document.querySelectorAll("div[role='main']")]
     .filter(m => m.querySelector('[data-item-id]')).pop();
 if (!main) return null;
@@ -41,8 +37,21 @@ return {
     itens: [...main.querySelectorAll('[data-item-id]')].map(e => ({
         id: e.dataset.itemId, rotulo: e.getAttribute('aria-label') || '', href: e.href || '',
     })),
+    avaliacoes: [...main.querySelectorAll("[role='img'][aria-label]")]
+        .map(e => e.getAttribute('aria-label').match(/^([\d.]+) avalia/)?.[1]).find(Boolean) || '',
+    // Só nota e texto: o nome de quem avaliou não interessa e é dado pessoal
+    comentarios: [...main.querySelectorAll('[data-review-id]')]
+        .filter(e => !e.parentElement.closest('[data-review-id]')).map(e => ({
+            nota: e.querySelector("[role='img'][aria-label*='estrela']")?.getAttribute('aria-label') || '',
+            texto: (e.querySelector(':scope [lang] span') || e.querySelector(':scope [lang]'))?.innerText || '',
+        })).filter(c => c.texto),
 };
 """
+
+_SCROLL_DOWN_JS = "const f = document.querySelector(\"div[role='feed']\"); if (f) f.scrollTop = f.scrollHeight;"
+_SCROLL_UP_JS = "const f = document.querySelector(\"div[role='feed']\"); if (f) f.scrollTop -= 800;"
+_LIST_ENDED_JS = ("return /final da lista/i.test("
+                  "document.querySelector(\"div[role='feed']\")?.innerText.slice(-300) || '');")
 
 _PHONE = re.compile(r'0[358]00[\s-]?\d{3}[\s-]?\d{4}|(?:\(?\d{2}\)?\s?)?9?\d{4}-\d{4}')
 _RATING = re.compile(r'(\d[.,]\d)')
@@ -120,6 +129,10 @@ def apply_panel(lead: dict, panel: dict):
         lead["nota_google"] = rating.group(1)
     if panel["categoria"]:
         lead["categoria_google"] = panel["categoria"]
+    if panel.get("avaliacoes"):
+        lead["avaliacoes_google"] = panel["avaliacoes"]
+    if panel.get("comentarios"):
+        lead["reviews"] = [f"{c['nota'].strip()}: {' '.join(c['texto'].split())}" for c in panel["comentarios"]]
     for item in panel["itens"]:
         if item["id"].startswith("phone:tel:"):
             lead["telefone"] = item["id"].removeprefix("phone:tel:")
@@ -138,18 +151,8 @@ def apply_panel(lead: dict, panel: dict):
 class GoogleMapsScraper:
     """Um Chrome que faz várias buscas. Usar com `with`, para sempre fechar o navegador."""
 
-    def __init__(self, headless=True):
-        options = Options()
-        if headless:
-            options.add_argument("--headless=new")
-        options.add_argument("--lang=pt-BR")
-        options.add_argument("--window-size=1366,900")
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.page_load_strategy = 'eager'  # Não esperar recursos secundários
-        self.driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
-        self.driver.set_page_load_timeout(30)
-        self.driver.set_script_timeout(15)
+    def __init__(self, headless=None):
+        self.driver = new_chrome(maps_headless() if headless is None else headless)
 
     def __enter__(self):
         return self
@@ -177,6 +180,14 @@ class GoogleMapsScraper:
 
     def _panel(self):
         return self.driver.execute_script(_PANEL_JS)
+
+    def _full_panel(self):
+        """Painel com os comentários, que aparecem um pouco depois do resto."""
+        panel = self._wait_for(self._panel, 10)
+        if panel and panel.get("avaliacoes") and not panel.get("comentarios"):
+            self._wait_for(lambda: (self._panel() or {}).get("comentarios"), 4)
+            panel = self._panel() or panel
+        return panel
 
     def _open_search(self, query):
         """Abre a busca e devolve os primeiros cartões ([] = nenhum resultado de verdade)."""
@@ -207,12 +218,16 @@ class GoogleMapsScraper:
                     if key not in seen:
                         found.setdefault(key, lead)
             on_scroll(min(len(found), wanted), wanted)
-            if len(found) >= wanted or stalled >= 3 or len(cards) < 2:
+            if len(found) >= wanted or stalled >= 4 or len(cards) < 2:
+                break
+            if stalled and self.driver.execute_script(_LIST_ENDED_JS):
                 break
             before = len(cards)
-            self.driver.execute_script(
-                "const f = document.querySelector(\"div[role='feed']\"); if (f) f.scrollTop = f.scrollHeight;")
-            self._wait_for(lambda: len(self._cards()) > before, delay)
+            if stalled:  # já estamos no fim: sem subir antes, a página não percebe a rolagem
+                self.driver.execute_script(_SCROLL_UP_JS)
+                time.sleep(0.5)
+            self.driver.execute_script(_SCROLL_DOWN_JS)
+            self._wait_for(lambda: len(self._cards()) > before, delay * (1 + stalled))
             cards = self._cards()
             stalled = 0 if len(cards) > before else stalled + 1
         selected = dict(list(found.items())[:wanted])
@@ -232,7 +247,7 @@ class GoogleMapsScraper:
             on_detail(idx, len(to_open))
             try:
                 self.driver.get(lead["maps_url"])
-                panel = self._wait_for(self._panel, 10)
+                panel = self._full_panel()
             except Exception as e:
                 print(f"  [AVISO] Erro ao abrir {lead['empresa']}: {e}")
                 panel = None
@@ -248,6 +263,6 @@ class GoogleMapsScraper:
 
 
 if __name__ == "__main__":
-    with GoogleMapsScraper(headless=False) as bot:
+    with GoogleMapsScraper() as bot:
         for item in bot.run("Clínicas em Fortaleza", max_leads=5, modo_rapido=False):
             print(item)

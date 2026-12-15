@@ -2,19 +2,21 @@
 
 import functools
 import re
+import time
 from urllib.parse import unquote, urljoin, urlsplit
 
-import requests
 from bs4 import BeautifulSoup
 
+from browser import new_chrome
 from links import instagram_profile, is_platform, whatsapp_number
+from safe_http import check_public, public_session
 
 print = functools.partial(print, flush=True)
 
 _MAX_BYTES = 2_000_000
 _EMAIL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}')
 _NOT_EMAIL = re.compile(r'\.(png|jpe?g|gif|svg|webp|css|js)$|@(example|exemplo|email|dominio|domain|'
-                        r'seudominio|sentry|.*\.sentry|.*wixpress|sentry-next)\b', re.I)
+                        r'seudominio|sentry|.*\.sentry|.*wixpress|sentry-next|wix\.com|shopify|cloudflare|w3\.org)\b', re.I)
 _CNPJ = re.compile(r'(?<!\d)\d{2}\.?\d{3}\.?\d{3}/\d{4}-?\d{2}(?!\d)')
 _USEFUL_PAGE = re.compile(r'contato|contact|fale-?conosco|sobre|quem-?somos|privacidade|termos', re.I)
 
@@ -65,7 +67,8 @@ def extract_contacts(html: str, url: str) -> dict:
 
 def _download(url: str) -> tuple[str, str] | None:
     """(html, url final) ou None."""
-    with requests.get(url, timeout=10, stream=True, headers={"User-Agent": "Mozilla/5.0"}) as res:
+    check_public(url)
+    with public_session() as session, session.get(url, timeout=10, stream=True) as res:
         if res.status_code != 200 or "html" not in res.headers.get("Content-Type", ""):
             return None
         body = res.raw.read(_MAX_BYTES, decode_content=True)
@@ -85,23 +88,77 @@ def _useful_links(html: str, base: str) -> list[str]:
     return sorted(links, key=lambda u: not re.search(r'conta|privacidade', u, re.I))
 
 
-def visit_website(url: str) -> dict:
-    """Lê a página inicial e, se faltar e-mail ou CNPJ, até 2 páginas de contato/privacidade."""
-    found = {}
+class SiteBrowser:
+    """Chrome sem janela para sites montados em JavaScript. Só abre quando é usado pela primeira vez.
+
+    É separado do Chrome do Instagram, que está com a conta do usuário aberta.
+    """
+
+    def __init__(self):
+        self._driver = None
+        self._broken = False
+
+    def close(self):
+        driver, self._driver = self._driver, None
+        if driver:
+            try:
+                driver.quit()
+            except Exception as e:
+                print(f"  [AVISO] Erro ao fechar o Chrome dos sites: {e}")
+
+    def read(self, url: str) -> tuple[str, str] | None:
+        """(html, url final) depois de a página ser montada, ou None."""
+        if self._broken:
+            return None
+        check_public(url)
+        if not self._driver:
+            try:
+                self._driver = new_chrome(headless=True, block_downloads=True)
+            except Exception as e:
+                self._broken = True
+                print(f"  [AVISO] Não consegui abrir o Chrome para ler sites: {e}")
+                return None
+        try:
+            self._driver.get(url)
+            deadline = time.monotonic() + 5
+            while True:
+                html, final_url = self._driver.page_source, self._driver.current_url
+                if "whatsapp" in extract_contacts(html, final_url) or time.monotonic() > deadline:
+                    break
+                time.sleep(0.7)
+        except Exception:
+            self.close()  # pode ter travado: o próximo site abre outro
+            raise
+        check_public(final_url)  # o site pode ter redirecionado
+        return html, final_url
+
+
+def _try_read(read, url: str) -> tuple[str, str] | None:
     try:
-        page = _download(url)
-        if not page:
-            return found
-        html, final_url = page
-        found = extract_contacts(html, final_url)
-        if is_platform(final_url):
-            return found
-        for link in _useful_links(html, final_url)[:2]:
-            if "email" in found and "cnpj" in found:
-                break
-            extra = _download(link)
-            if extra:
-                found = {**extract_contacts(*extra), **found}
+        return read(url)
     except Exception as e:
-        print(f"  [AVISO] Erro ao ler o site {url}: {e}")
+        print(f"  [AVISO] Erro ao ler o site {url}: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}")
+        return None
+
+
+def visit_website(url: str, browser: SiteBrowser | None = None) -> dict:
+    """Lê a página inicial e, se faltar e-mail ou CNPJ, até 2 páginas de contato/privacidade.
+
+    Com `browser`, abre também no Chrome a página em que faltou WhatsApp ou Instagram.
+    """
+    page = _try_read(_download, url)
+    found = extract_contacts(*page) if page else {}
+    if browser and not (page and is_platform(page[1])) and not {"whatsapp", "instagram"} <= found.keys():
+        rendered = _try_read(browser.read, url)
+        if rendered:
+            found = {**extract_contacts(*rendered), **found}
+            page = rendered
+    if not page or is_platform(page[1]):
+        return found
+    for link in _useful_links(*page)[:2]:
+        if "email" in found and "cnpj" in found:
+            break
+        extra = _try_read(_download, link)
+        if extra:
+            found = {**extract_contacts(*extra), **found}
     return found
