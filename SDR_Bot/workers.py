@@ -1,224 +1,170 @@
-"""Worker de background para processar tarefas de scraping e enriquecimento."""
+"""Worker de background: tira tarefas da fila, executa e registra o resultado."""
 
-import os
-import re
-import time
 import functools
+import time
 
-# Fix #16: importações movidas para o topo (eram importações tardias dentro de funções)
-from utils import normalize_lead
-import supabase_client as supa
 import database as db
-from main import GoogleMapsScraper
-from enrichment import (
-    enrich_leads,
-    discover_instagram,
-    _try_discover_instagram_from_website,
-    _try_discover_instagram_from_google,
-    process_instagram_contact,
-    _build_enrich_prompt,
-    _call_openai,
-)
-from social_scraper import SocialScraper
+import supabase_client as supa
+from enrichment import enrich_with_ai, find_contacts
+from main import GoogleMapsScraper, MapsPageError
+from public_data import list_bairros
+from utils import is_valid_phone, normalize_lead
 
 print = functools.partial(print, flush=True)
 
-
-def is_valid_contact(lead: dict) -> bool:
-    """Valida se o lead possui um telefone válido."""
-    phone = str(lead.get('telefone', '')).strip()
-    return phone not in ("Não identificado", "None", "", "null")
+_MAX_FAILURES_IN_A_ROW = 3
 
 
-def run_scraper_task(task_id: int, payload: dict, extraction_status: dict):
-    """Executa uma tarefa de scraping do Google Maps."""
-    nicho = payload.get('nicho')
-    cidade_input = payload.get('cidade')
-    bairros_input = payload.get('bairros', '')
-    estado = payload.get('estado')
-    volume = payload.get('volume', 20)
-    delay = payload.get('delay', 2.0)
-    modo_rapido = payload.get('modo_rapido', True)
+def _split(text) -> list[str]:
+    return [t.strip() for t in (text or '').split(',') if t.strip()]
 
-    try:
-        extraction_status["running"] = True
-        cidades = [c.strip() for c in cidade_input.split(',') if c.strip()]
-        bairros_raw = [b.strip() for b in bairros_input.split(',') if b.strip()]
-        bairros = bairros_raw if bairros_raw else [""] # Pelo menos 1 iteração vazia se não houver bairros
 
-        all_results = []
-        total_steps = len(cidades) * len(bairros)
-        current_step = 0
+def _scrape(task_id: int, payload: dict, collected: list, progress_span: int = 100,
+            detailed: bool = False) -> list[str]:
+    """Varre o Maps, salvando a cada busca, e acrescenta os leads em `collected`.
 
-        for cidade in cidades:
-            for bairro in bairros:
-                current_step += 1
-                
-                if bairro:
-                    city_prefix = f"[{current_step}/{total_steps}] {bairro}, {cidade}: "
-                    query = f"{nicho} em {bairro}, {cidade} {estado}"
-                else:
-                    city_prefix = f"[{current_step}/{total_steps}] {cidade}: "
-                    query = f"{nicho} em {cidade} {estado}"
-                    
-                bot = GoogleMapsScraper(nicho=nicho, cidade=cidade, estado=estado, headless=True)
+    Retorna avisos para o usuário. `progress_span` é a fatia da barra que cabe à varredura.
+    """
+    nicho, estado = payload.get('nicho') or '', payload.get('estado') or ''
+    volume = max(1, int(payload.get('volume') or 20))
+    modo_rapido = payload.get('modo_rapido', True) and not detailed
+    auto = payload.get('bairros_auto') and not _split(payload.get('bairros'))
+    cidades = _split(payload.get('cidade'))
+    if not cidades or not nicho.strip():
+        raise ValueError("Informe o nicho e pelo menos uma cidade.")
 
-                def scroll_cb(curr, tot):
-                    base_p = ((current_step - 1) / total_steps) * 100
-                    step_p = ((curr / tot) * 20) / total_steps
-                    p = min(99, base_p + step_p)
-                    msg = f"{city_prefix}Fase 1/3: Varredura ({int((curr / tot) * 100)}%)"
-                    db.update_task(task_id, progress=int(p), status_message=msg)
-                    extraction_status.update({"progress": int(p), "status_message": msg})
+    seen, warnings = set(), []
+    failures, in_a_row, unsaved, without_phone = 0, 0, 0, 0
 
-                def extract_cb(curr, tot):
-                    base_p = ((current_step - 1) / total_steps) * 100
-                    step_p = (20 + ((curr / tot) * 80)) / total_steps
-                    p = min(99, base_p + step_p)
-                    msg = f"{city_prefix}Fase 2/3: Extração ({curr}/{tot})"
-                    db.update_task(task_id, progress=int(p), status_message=msg)
-                    extraction_status.update({"progress": int(p), "status_message": msg})
-
-                results = bot.run(
-                    query,
-                    scroll_times=max(5, volume // 5),
-                    scroll_delay=delay,
-                max_leads=volume,
-                modo_rapido=modo_rapido,
-                progress_callback=scroll_cb,
-                extraction_callback=extract_cb
-            )
-                if results:
-                    new_leads = [normalize_lead(res_lead) for res_lead in results]
-                    all_results.extend(new_leads)
-                    print(f"{city_prefix}Concluída com {len(new_leads)} leads novos. "
-                          f"Total acumulado: {len(all_results)}")
-
-        if all_results:
-            valid_results = [lead for lead in all_results if is_valid_contact(lead)]
-            if valid_results:
-                supa.insert("leads", valid_results, upsert=True)
-                print(f"Inseridos {len(valid_results)} leads válidos no Supabase.")
+    with GoogleMapsScraper(headless=True) as bot:
+        for city_idx, cidade in enumerate(cidades):
+            if auto:
+                db.report_progress(task_id, city_idx / len(cidades) * progress_span,
+                                   f"Buscando a lista de bairros de {cidade}...")
+                bairros = list_bairros(cidade, estado)
+                if not bairros:
+                    bairros = ("",)
+                    warnings.append(f"O IBGE não tem a lista de bairros de {cidade}; busquei a cidade toda.")
             else:
-                print("Nenhum lead com telefone encontrado para inserir nesta etapa.")
+                bairros = _split(payload.get('bairros')) or [""]
+            city_total = 0
 
-        db.update_task(task_id, status='completed', progress=100,
-                       status_message="Concluído!", results=all_results)
+            for idx, bairro in enumerate(bairros):
+                # Na divisão automática o volume é da cidade; na manual, de cada bairro
+                wanted = volume - city_total if auto else volume
+                if wanted <= 0:
+                    break
+                local = f"{bairro}, {cidade}" if bairro else cidade
 
-    except Exception as e:
-        db.handle_task_failure(task_id, str(e))  # Fix #7
-    finally:
-        extraction_status["running"] = False
+                def report(fraction, message):
+                    part = city_total / volume if auto else (idx + fraction) / len(bairros)
+                    db.report_progress(task_id, (city_idx + min(part, 1)) / len(cidades) * progress_span,
+                                       f"{local}: {message} ({len(collected)} leads até agora)")
+
+                try:
+                    found = bot.run(
+                        f"{nicho} em {local} {estado}", max_leads=wanted, seen=seen,
+                        scroll_delay=payload.get('delay', 2.0), modo_rapido=modo_rapido,
+                        on_scroll=lambda done, total: report(0.2 * done / total, f"procurando {done}/{total}"),
+                        on_detail=lambda done, total: report(0.2 + 0.8 * done / total,
+                                                             f"abrindo empresa {done + 1}/{total}"))
+                    in_a_row = 0
+                except (db.TaskCancelled, MapsPageError):
+                    raise
+                except Exception as e:  # um bairro com problema não derruba os outros
+                    print(f"[AVISO] Busca em {local} falhou: {e}")
+                    failures, in_a_row = failures + 1, in_a_row + 1
+                    if in_a_row >= _MAX_FAILURES_IN_A_ROW or len(cidades) * len(bairros) == 1:
+                        raise
+                    continue
+
+                leads = [normalize_lead({"cidade": cidade.title(), "estado": estado.upper(), **lead,
+                                         "nicho": nicho.title()}) for lead in found]
+                phones = {l["telefone"] for l in leads if is_valid_phone(l["telefone"])}
+                without_phone += sum(not is_valid_phone(l["telefone"]) for l in leads)
+                unsaved += len(phones) - (supa.upsert_leads(leads) if phones else 0)
+                collected.extend(leads)
+                city_total += len(leads)
+
+    if failures:
+        if not collected:
+            raise RuntimeError("Nenhuma busca funcionou.")
+        warnings.append(f"{failures} busca(s) falharam.")
+    if unsaved:
+        warnings.append(f"Atenção: {unsaved} lead(s) não foram salvos no banco.")
+    if without_phone:
+        warnings.append(f"{without_phone} empresa(s) sem telefone ficaram só nesta lista.")
+    return warnings
 
 
-def run_fullflow_task(task_id: int, payload: dict, extraction_status: dict):
-    """Executa o fluxo completo: Varredura → Instagram → IA Enriquecer."""
+def _missed_by_ai(missed: int) -> list[str]:
+    return [f"{missed} lead(s) ficaram sem resposta da IA."] if missed else []
+
+
+def _progress(task_id, start, end, label):
+    """Callback de andamento que ocupa o trecho [start, end] da barra."""
+    return lambda done, n: db.report_progress(task_id, start + done * (end - start), label.format(n=n))
+
+
+def _run_scrape(task_id, payload, collected):
+    warnings = _scrape(task_id, payload, collected)
+    return collected, ["Concluído!" if collected else "A varredura não encontrou empresas."] + warnings
+
+
+def _run_contacts(task_id, payload, _):
+    leads = payload.get('leads', [])
+    results = find_contacts(leads, _progress(task_id, 0, 100, f"Buscando contatos ({{n}}/{len(leads)})..."))
+    return results, ["Busca de contatos concluída!"]
+
+
+def _run_enrich(task_id, payload, _):
+    results, missed = enrich_with_ai(payload.get('leads', []),
+                                     _progress(task_id, 0, 100, "Enriquecendo lote {n}..."))
+    return results, ["Enriquecimento concluído!"] + _missed_by_ai(missed)
+
+
+def _run_fullflow(task_id, payload, collected):
+    # As fases seguintes dependem do site, que só aparece no painel da empresa
+    warnings = _scrape(task_id, payload, collected, progress_span=40, detailed=True)
+    if not collected:
+        return [], ["A varredura não encontrou empresas."] + warnings
+    leads = find_contacts(collected, _progress(
+        task_id, 40, 70, f"[2/3] Contatos ({{n}}/{len(collected)})..."))
+    collected[:] = leads
+    leads, missed = enrich_with_ai(leads, _progress(task_id, 70, 99, "[3/3] IA lote {n}..."))
+    return leads, ["Fluxo completo concluído!"] + warnings + _missed_by_ai(missed)
+
+
+_RUNNERS = {'scrape': _run_scrape, 'instagram': _run_contacts,
+            'enrich': _run_enrich, 'fullflow': _run_fullflow}
+
+
+def execute(task: dict):
+    """Executa uma tarefa e registra o desfecho: concluída, cancelada ou falha."""
+    task_id, collected = task['id'], []
+    db.update_task(task_id, status='running', progress=0, status_message='Iniciando...')
     try:
-        # === FASE 1: Varredura ===
-        db.update_task(task_id, status_message="[1/3] Iniciando varredura...")
-        run_scraper_task(task_id, payload, extraction_status)
-
-        task_data = db.get_task(task_id)
-        if not task_data or task_data.get('status') == 'failed':
-            return
-
-        scraped_leads = task_data.get('results', [])
-        if not scraped_leads:
-            db.update_task(task_id, status='completed', progress=100,
-                           status_message="Varredura não encontrou leads.", results=[])
-            return
-
-        # === FASE 2: Buscar Instagram ===
-        db.update_task(task_id, status='running', progress=40,
-                       status_message=f"[2/3] Buscando Instagram em {len(scraped_leads)} leads...")
-
-        ig_user_env = os.getenv("INSTAGRAM_USER")
-        ig_pw_env = os.getenv("INSTAGRAM_PW")
-        s_scraper = SocialScraper(headless=True, user=ig_user_env, password=ig_pw_env)
-
-        for idx, lead in enumerate(scraped_leads):
-            lead = normalize_lead(lead)
-            pct = 40 + int(((idx + 1) / len(scraped_leads)) * 20)
-            db.update_task(task_id, progress=pct,
-                           status_message=f"[2/3] Instagram ({idx + 1}/{len(scraped_leads)})...")
-            _try_discover_instagram_from_website(lead)
-            _try_discover_instagram_from_google(lead)
-            process_instagram_contact(lead, s_scraper)
-            
-            if is_valid_contact(lead):
-                supa.insert("leads", [lead], upsert=True)
-                
-            scraped_leads[idx] = lead
-            time.sleep(1)
-
-        s_scraper.close()
-
-        # === FASE 3: IA Enriquecer ===
-        db.update_task(task_id, status='running', progress=65,
-                       status_message=f"[3/3] Enriquecendo {len(scraped_leads)} leads com IA...")
-
-        batch_size = 5
-        enriched_results = []
-        leads_to_enrich = [
-            l for l in scraped_leads
-            if not l.get('decisor') or l.get('decisor') == 'Não identificado'
-            or not l.get('dores') or len(l.get('dores', [])) == 0
-        ]
-
-        for i in range(0, len(leads_to_enrich), batch_size):
-            batch = leads_to_enrich[i:i + batch_size]
-            pct = 65 + int(((i + batch_size) / max(len(leads_to_enrich), 1)) * 35)
-            db.update_task(task_id, progress=min(pct, 99),
-                           status_message=f"[3/3] IA lote {i // batch_size + 1}...")
-
-            prompt = _build_enrich_prompt(batch)
-            batch_data = _call_openai(prompt)
-
-            if batch_data:
-                for enriched_lead in batch_data:
-                    e_nome = str(enriched_lead.get('empresa', '')).lower().strip()
-                    original_lead = next(
-                        (l for l in batch
-                         if str(l.get('empresa') or l.get('Empresa', '')).lower().strip() == e_nome),
-                        {}
-                    )
-                    merged = normalize_lead({**original_lead, **enriched_lead})
-                    enriched_results.append(merged)
-                    
-                    if is_valid_contact(merged):
-                        supa.insert("leads", [merged], upsert=True)
-
+        results, messages = _RUNNERS[task['type']](task_id, task['payload'] or {}, collected)
         db.update_task(task_id, status='completed', progress=100,
-                       status_message="Fluxo completo concluído!",
-                       results=enriched_results or scraped_leads)
-
+                       status_message=" ".join(messages), results=results)
+    except db.TaskCancelled:
+        db.update_task(task_id, status='cancelled', results=collected,
+                       status_message="Cancelada. O que já tinha sido salvo foi mantido.")
+    except (MapsPageError, ValueError) as e:  # repetir daria o mesmo resultado
+        db.update_task(task_id, results=collected)
+        db.handle_task_failure(task_id, str(e), retry=False)
     except Exception as e:
-        db.handle_task_failure(task_id, str(e))  # Fix #7
-    finally:
-        extraction_status["running"] = False
+        db.handle_task_failure(task_id, str(e))
 
 
-def worker_loop(extraction_status: dict):
+def worker_loop():
     """Loop infinito que processa tarefas da fila."""
-    print("DEBUG: Worker de background iniciado.")
+    print("Worker de background iniciado.")
     while True:
         try:
             task = db.get_pending_task()
             if task:
-                task_id = task['id']
-                t_type = task['type']
-                payload = task['payload']
-                db.update_task(task_id, status='running', status_message='Iniciando...')
-
-                if t_type == 'scrape':
-                    run_scraper_task(task_id, payload, extraction_status)
-                elif t_type == 'enrich':
-                    enrich_leads(task_id, payload)
-                elif t_type == 'instagram':
-                    discover_instagram(task_id, payload)
-                elif t_type == 'fullflow':
-                    run_fullflow_task(task_id, payload, extraction_status)
-
+                execute(task)
             time.sleep(2)
         except Exception as e:
             print(f"ERRO no worker_loop: {e}")

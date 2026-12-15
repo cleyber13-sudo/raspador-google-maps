@@ -6,6 +6,7 @@ import time
 import requests
 import functools
 from dotenv import load_dotenv
+from utils import DB_FIELDS, format_phone, is_mobile_brazil, is_valid_phone, known_fields, phone_variants
 
 print = functools.partial(print, flush=True)
 load_dotenv(override=True)
@@ -27,68 +28,160 @@ def _headers(content_type=False, prefer=None):
     return h
 
 
-def insert(table, data, upsert=False):
-    """Insere dados no Supabase com retry, deduplicação e fallback individual."""
-    if not SUPABASE_URL or not SUPABASE_KEY:
-        print("ERRO: Credenciais Supabase ausentes.")
-        return None
-
-    if upsert and isinstance(data, list):
-        seen = {}
-        for item in data:
-            phone_key = str(item.get('telefone', '')).strip()
-            is_invalid = phone_key in ("Não identificado", "None", "", "null")
-            key = item.get('empresa', id(item)) if is_invalid else phone_key
-            seen[key] = item  # sobrescreve com o item mais recente se duplicado
-        removed = len(data) - len(seen)
-        if removed > 0:
-            print(f"DEBUG: {removed} lead(s) duplicado(s) removido(s) antes de enviar ao Supabase.")
-        data = list(seen.values())
-
-    # Prevenir Erro 500 (Unique Constraint ON CONFLICT com múltiplas strings "Não identificado")
-    # Postgres permite múltiplos valores NULL em colunas UNIQUE sem acusar conflito.
-    if isinstance(data, list):
-        for item in data:
-            if str(item.get('telefone', '')).strip() in ("Não identificado", "None", "", "null"):
-                item['telefone'] = None
-    elif isinstance(data, dict):
-        if str(data.get('telefone', '')).strip() in ("Não identificado", "None", "", "null"):
-            data['telefone'] = None
-
-    url = f"{SUPABASE_URL}/rest/v1/{table}"
-    if upsert:
-        url += "?on_conflict=telefone"
-
-    prefer = "resolution=merge-duplicates" if upsert else "return=minimal"
-    headers = _headers(content_type=True, prefer=prefer)
-
-    max_attempts = 3
+def _request(method, url, max_attempts=3, **kwargs):
+    """Chama a API repetindo só em falha passageira (rede, 429, 5xx). None = sem resposta."""
+    res = None
     for attempt in range(max_attempts):
         try:
-            res = requests.post(url, json=data, headers=headers, timeout=20)
-            if res.status_code in [200, 201, 204]:
-                count = len(data) if isinstance(data, list) else 1
-                print(f"SUCESSO: {count} leads salvos no Supabase (Tentativa {attempt + 1}).")
-                return res
-            else:
-                print(f"AVISO: Falha ao inserir no Supabase (Status {res.status_code}). Tentativa {attempt + 1}/{max_attempts}")
-                print(f"Detalhe: {res.text}")
-                if attempt == max_attempts - 1 and isinstance(data, list) and len(data) > 1:
-                    print("FALLBACK: Tentando inserção individual para salvar o máximo possível...")
-                    success_count = 0
-                    for item in data:
-                        inner_res = insert(table, [item], upsert=upsert)
-                        if inner_res and inner_res.status_code in [200, 201, 204]:
-                            success_count += 1
-                    print(f"CRÍTICO: Finalizada inserção individual. Sucesso em {success_count}/{len(data)} leads.")
-                    return None
-        except Exception as e:
+            res = requests.request(method, url, timeout=20, **kwargs)
+            if res.status_code != 429 and res.status_code < 500:
+                break
+            print(f"AVISO: Supabase respondeu {res.status_code}. Tentativa {attempt + 1}/{max_attempts}")
+        except requests.RequestException as e:
+            res = None
             print(f"ERRO DE REDE no Supabase: {e}. Tentativa {attempt + 1}/{max_attempts}")
-
         if attempt < max_attempts - 1:
             time.sleep(2 * (attempt + 1))
+    if res is not None and res.status_code >= 400:
+        print(f"AVISO: Supabase recusou {method} (Status {res.status_code}): {res.text}")
+    return res
 
-    return None
+
+# Colunas criadas por sql/001_melhorias.sql. Enquanto o usuário não rodar o arquivo, elas
+# ficam de fora das gravações: uma coluna inexistente faria o Supabase recusar o lead inteiro.
+NEW_COLUMNS = ("place_id", "maps_url", "endereco", "cnpj", "razao_social", "data_abertura",
+               "ultimo_contato", "proximo_contato", "anotacoes")
+_missing = {"columns": frozenset(NEW_COLUMNS), "checked_at": None}
+
+
+def missing_columns() -> frozenset:
+    """Quais das colunas novas ainda não existem no banco (confere no máximo 1 vez por minuto)."""
+    checked_at = _missing["checked_at"]
+    if checked_at is not None and (not _missing["columns"] or time.monotonic() - checked_at < 60):
+        return _missing["columns"]
+
+    def exists(columns):
+        res = requests.request("GET", f"{SUPABASE_URL}/rest/v1/leads", headers=_headers(), timeout=20,
+                               params={"select": ",".join(columns), "limit": 1})
+        if res.status_code not in (200, 400):
+            raise requests.RequestException(f"status {res.status_code}")
+        return res.status_code == 200
+
+    try:
+        missing = [] if exists(NEW_COLUMNS) else [c for c in NEW_COLUMNS if not exists([c])]
+    except requests.RequestException as e:
+        print(f"AVISO: Não consegui conferir as colunas do banco: {e}")
+        return _missing["columns"]
+    if missing:
+        print(f"AVISO: Rode sql/001_melhorias.sql no Supabase. Colunas ausentes: {', '.join(missing)}")
+    _missing.update(columns=frozenset(missing), checked_at=time.monotonic())
+    return _missing["columns"]
+
+
+def _writable(data: dict) -> dict:
+    """Só o que pode ir para o banco: sem chaves internas e sem colunas que não existem."""
+    skip = missing_columns().union(DB_FIELDS)
+    return {k: v for k, v in data.items() if not k.startswith("_") and k not in skip}
+
+
+def _ok(res) -> bool:
+    return res is not None and res.status_code < 300
+
+
+def _in_filter(values) -> str:
+    """Filtro in.(...) do PostgREST, com valores entre aspas."""
+    return "in.(" + ",".join(f'"{v}"' for v in values) + ")"
+
+
+def _find_ids_by_phone(table, phones):
+    """Mapa telefone padronizado -> id dos leads já salvos, em qualquer grafia."""
+    variants = [v for p in phones for v in phone_variants(p)]
+    res = _request("GET", f"{SUPABASE_URL}/rest/v1/{table}", headers=_headers(),
+                   params={"select": "id,telefone", "telefone": _in_filter(variants)})
+    if not _ok(res):
+        return None
+    return {format_phone(row["telefone"]): row["id"] for row in res.json()}
+
+
+def _insert_new(table, leads) -> int:
+    """Insere leads novos. Se o lote for recusado, tenta um a um para salvar o máximo."""
+    if not leads:
+        return 0
+    leads = [_writable(lead) for lead in leads]
+    keys = {k for lead in leads for k in lead}
+    rows = [{k: lead.get(k) for k in keys} for lead in leads]  # a API exige chaves iguais no lote
+    res = _request("POST", f"{SUPABASE_URL}/rest/v1/{table}", json=rows,
+                   params={"on_conflict": "telefone"},
+                   headers=_headers(content_type=True,
+                                    prefer="resolution=ignore-duplicates,return=minimal"))
+    if _ok(res):
+        return len(rows)
+    if len(rows) > 1 and res is not None:
+        print("FALLBACK: Tentando inserção individual...")
+        return sum(_insert_new(table, [lead]) for lead in leads)
+    return 0
+
+
+def upsert_leads(leads, table="leads") -> int:
+    """Salva leads com telefone e retorna quantos foram gravados.
+
+    Lead novo entra completo. Lead que já existe recebe só os campos com informação
+    real: uma nova varredura não pode apagar status, decisor, e-mail ou dores.
+    """
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        print("ERRO: Credenciais Supabase ausentes.")
+        return 0
+
+    by_phone = {}
+    for lead in leads:
+        if not is_valid_phone(lead.get("telefone")):
+            continue
+        phone = format_phone(lead["telefone"])
+        clean = {k: v for k, v in lead.items() if not k.startswith("_")}
+        previous = by_phone.get(phone)
+        by_phone[phone] = {**previous, **known_fields(clean)} if previous else clean
+        by_phone[phone]["telefone"] = phone
+
+    saved, chunk_size = 0, 10
+    phones = list(by_phone)
+    for i in range(0, len(phones), chunk_size):
+        chunk = phones[i:i + chunk_size]
+        existing = _find_ids_by_phone(table, chunk)
+        if existing is None:
+            continue
+        saved += _insert_new(table, [by_phone[p] for p in chunk if p not in existing])
+        for phone in chunk:
+            if phone in existing:
+                changes = known_fields(by_phone[phone])
+                changes.pop("telefone")  # já é a chave; a grafia antiga continua válida
+                saved += 1 if not changes or update(table, changes, {"id": existing[phone]}) else 0
+
+    print(f"Supabase: {saved}/{len(by_phone)} leads salvos.")
+    return saved
+
+
+def save_lead(lead, original_phone) -> bool:
+    """Grava o resultado de uma etapa num lead, achando-o pelo telefone ANTERIOR.
+
+    A busca no Instagram pode trocar o telefone; procurar pelo novo não acharia a
+    linha (ou criaria uma segunda).
+    """
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        print("ERRO: Credenciais Supabase ausentes.")
+        return False
+    match = {"empresa": lead.get("empresa"), "telefone": original_phone}
+    changes = known_fields(lead)
+    rows = update("leads", changes, match)
+    if rows is None and "telefone" in changes:
+        # O telefone novo pode já pertencer a outro lead: mantém o antigo e salva o resto.
+        changes = {k: v for k, v in changes.items() if k not in ("telefone", "tipo_tel")}
+        rows = update("leads", changes, match)
+        if rows and is_valid_phone(original_phone):
+            lead["telefone"] = format_phone(original_phone)
+            lead["tipo_tel"] = "Celular" if is_mobile_brazil(original_phone) else "Fixo"
+    if rows == 0:
+        return upsert_leads([lead]) > 0
+    return bool(rows)
 
 
 def check_exists(phone):
@@ -106,15 +199,23 @@ def check_exists(phone):
 
 
 def update(table, data, match_params):
-    """Atualiza um registro no Supabase baseado nos parâmetros de match."""
+    """Atualiza registros e retorna quantos foram alterados (None = falha na API)."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return None
-    query = "&".join([f"{k}=eq.{v}" for k, v in match_params.items()])
-    url = f"{SUPABASE_URL}/rest/v1/{table}?{query}"
-    return requests.patch(url, json=data, headers=_headers(content_type=True))
+    params = {}
+    for key, value in match_params.items():
+        if key == "telefone":
+            params[key] = _in_filter(phone_variants(value)) if is_valid_phone(value) else "is.null"
+        else:
+            params[key] = f"eq.{value}"
+    # `params` codifica a URL: sem isso, "Silva & Souza" quebrava o filtro.
+    res = _request("PATCH", f"{SUPABASE_URL}/rest/v1/{table}", json=_writable(data),
+                   params={**params, "select": "id"},
+                   headers=_headers(content_type=True, prefer="return=representation"))
+    return len(res.json()) if _ok(res) else None
 
 
-def fetch_leads(nicho=None, cidade=None, estado=None, limit=1000, offset=0):
+def fetch_leads(nicho=None, cidade=None, estado=None, limit=1000, offset=0, retorno_ate=None):
     """Busca leads do Supabase com filtros opcionais e suporte a paginação iterativa (para burlar o limite nativo de 1000 da API)."""
     from urllib.parse import quote
     
@@ -134,7 +235,10 @@ def fetch_leads(nicho=None, cidade=None, estado=None, limit=1000, offset=0):
         if estado:
             url += f"&estado=ilike.*{quote(estado)}*"
             
-        res = requests.get(url, headers=_headers())
+        if retorno_ate:
+            url += f"&proximo_contato=lte.{quote(retorno_ate)}"
+
+        res = requests.get(url, headers=_headers(), timeout=30)
         if res.status_code == 200:
             data = res.json()
             for item in data:

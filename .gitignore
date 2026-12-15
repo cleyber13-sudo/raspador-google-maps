@@ -37,4 +37,6 @@ temp_clone/
 .agent/
 ig_cookies.json
 *.png
-tasks.db
+# Contêm dados de leads: nunca versionar
+tasks.db*
+tasks_dump*.json

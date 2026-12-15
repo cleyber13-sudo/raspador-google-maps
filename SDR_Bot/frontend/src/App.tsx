@@ -1,203 +1,186 @@
-import React, { useState, useEffect } from 'react';
-import { Search, MapPin, Download, AlertCircle, Loader2, Target, Zap, Activity, User, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Users, Tag, Globe, CheckCircle, Database } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Search, MapPin, Download, AlertCircle, Loader2, Target, Zap, Activity, User, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Users, Tag, Globe, CheckCircle, Database, ListChecks, MessageSquare, CalendarClock, XCircle } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import axios from 'axios';
+import { API_BASE, downloadCSV, errorMessage, formatCnpj, formatDay, formatPhone, hasComplaint, isSameLead, known, loadTemplates, phoneDigits, saveTemplates, whatsappLink } from './lead';
+import type { Lead, Templates } from './lead';
+import ContactPanel from './ContactPanel';
+import MessagesView from './MessagesView';
+import TasksView from './TasksView';
 
-// Fix #12: usar variável de ambiente do Vite para permitir deploy em produção
-const API_BASE = (import.meta as any).env?.VITE_API_BASE ?? "http://localhost:5000/api";
+type View = 'dashboard' | 'history' | 'tasks' | 'messages';
+const PARTIAL_TASKS = ['enrich', 'instagram']; // devolvem só os leads enviados
 
-// Helper: detecta se o texto de reclamação é na verdade positivo
-const isPositiveFeedback = (text?: string): boolean => {
-  if (!text) return false;
-  const lower = text.toLowerCase();
-  const positiveKeywords = ['sem reclamações', 'sem reclamação', 'ótima reputação', 'boa reputação',
-    'excelente', 'bom atendimento', 'ótimo atendimento', 'bem avaliado', 'clientes satisfeitos',
-    'não identificado', 'sem reclamações recorrentes'];
-  return positiveKeywords.some(kw => lower.includes(kw));
+/** Junta o resultado de uma tarefa parcial aos leads da tela, sem tocar no que o usuário escreveu. */
+const mergeLeads = (current: Lead[], updated: Lead[]): Lead[] => current.map(original => {
+  const found = updated.find(u => isSameLead(original, u));
+  if (!found) return original;
+  const { status, ultimo_contato, proximo_contato, anotacoes } = original;
+  return { ...original, ...found, status, ultimo_contato, proximo_contato, anotacoes, _telefone_anterior: undefined };
+});
+
+// Sem os campos calculados: "_telefone_anterior" de uma busca antiga atrapalharia a próxima junção
+const toPayload = (leads: Lead[]) => leads.map(lead =>
+  Object.fromEntries(Object.entries(lead).filter(([key]) => !key.startsWith('_'))));
+
+const isLocalDayDue = (day?: string | null): boolean => {
+  if (!day) return false;
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  return day.slice(0, 10) <= today;
 };
-
-interface Lead {
-  empresa: string;
-  telefone: string;
-  cidade: string;
-  estado?: string;
-  nicho: string;
-  website?: string;
-  instagram?: string;
-  tipo_tel?: string;
-  dores?: string[];
-  decisor?: string;
-  status?: 'Novo' | 'Contatado' | 'Agendado' | 'Sem Interesse' | 'Lixo';
-  email?: string;
-  reviews?: string[];
-  reclamacao?: string;
-  nota_google?: string;
-  avaliacoes_google?: string;
-  categoria_google?: string;
-}
 
 export default function App() {
   const [nicho, setNicho] = useState('Clinica Odontologica');
   const [cidade, setCidade] = useState('Fortaleza');
   const [bairros, setBairros] = useState('');
+  const [bairrosAuto, setBairrosAuto] = useState(false);
   const [estado, setEstado] = useState('CE');
   const [volume, setVolume] = useState(50);
   const [delay] = useState(4.0);
   const [modoDetalhado, setModoDetalhado] = useState(false);
-  const [status, setStatus] = useState<'idle' | 'running' | 'done' | 'error' | 'enriching'>('idle');
+  const [status, setStatus] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
+  const [taskId, setTaskId] = useState<number | null>(null);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [waMessage] = useState('Olá! Vi sua empresa [Empresa] no Google e gostaria de conversar.');
-  const [isEnriching, setIsEnriching] = useState(false);
+  const [templates, setTemplates] = useState<Templates>(loadTemplates);
   const [progress, setProgress] = useState(0);
-  const [totalSteps, setTotalSteps] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [searchTerm, setSearchTerm] = useState('');
+  const [sortByScore, setSortByScore] = useState(true);
+  const [onlyReturns, setOnlyReturns] = useState(false);
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<'dashboard' | 'history'>('dashboard');
+  const [activeView, setActiveView] = useState<View>('dashboard');
   const [isExporting, setIsExporting] = useState(false);
   const ITEMS_PER_PAGE = 50;
 
+  const watchTask = useCallback((id: number, message = 'Na fila...') => {
+    setError(null);
+    setProgress(0);
+    setStatusMessage(message);
+    setStatus('running');
+    setTaskId(id);
+  }, []);
+
+  // Ao abrir a página, volta a acompanhar a tarefa que estiver rodando
   useEffect(() => {
-    let interval: ReturnType<typeof setInterval>; // Fix #13: tipo correto
-    if (status === 'running') {
-      interval = setInterval(async () => {
-        try {
-          const res = await axios.get(`${API_BASE}/status`);
-          if (res.data.error) {
-            setError(res.data.error);
-            setStatus('error');
-          } else if (!res.data.running && res.data.status === 'completed') {
-            const newResults: Lead[] = res.data.last_results || [];
+    axios.get(`${API_BASE}/tasks`).then(res => {
+      const running = res.data.find((t: { status: string }) => t.status === 'running');
+      if (running) watchTask(running.id, running.status_message);
+    }).catch(() => undefined); // servidor fora do ar: o aviso aparece quando o usuário agir
+  }, [watchTask]);
 
-            setLeads(prev => {
-              // Se for uma tarefa de extração, substitui tudo
-              if (prev.length === 0 || newResults.length > 50) {
-                return newResults;
-              }
-              // Se for uma tarefa de enriquecimento, faz o merge
-              return prev.map(original => {
-                const o_nome = (original.empresa || '').toLowerCase().trim();
-                const o_tel = (original.telefone || '').replace(/\D/g, '');
-
-                const enriched = newResults.find(e => {
-                  const e_nome = (e.empresa || '').toLowerCase().trim();
-                  const e_tel = (e.telefone || '').replace(/\D/g, '');
-                  return (e_nome === o_nome) && (e_tel === o_tel || !e_tel || !o_tel);
-                });
-                return enriched ? { ...original, ...enriched } : original;
-              });
-            });
-
-            setStatus('done');
-            setProgress(0);
-            setTotalSteps(0);
-            clearInterval(interval);
-          } else {
-            setProgress(res.data.progress || 0);
-            setStatusMessage(res.data.status_message || '');
-          }
-        } catch (e) {
-          console.error("Erro no polling", e);
+  useEffect(() => {
+    if (taskId === null) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const { data: task } = await axios.get(`${API_BASE}/tasks/${taskId}`);
+        if (!active) return;
+        setStatusMessage(task.status_message || '');
+        setProgress(task.progress || 0);
+        if (task.status !== 'pending' && task.status !== 'running') {
+          const isPartial = PARTIAL_TASKS.includes(task.type);
+          setLeads(prev => isPartial && prev.length > 0 ? mergeLeads(prev, task.results) : isPartial || task.results.length > 0 ? task.results : prev);
+          if (task.error) setError(task.error);
+          setStatus(task.error ? 'error' : 'done');
+          setProgress(0);
+          setTaskId(null);
+          return;
         }
-      }, 3000);
-    }
-    return () => clearInterval(interval);
-  }, [status]);
+      } catch (e) {
+        console.error('Erro ao acompanhar a tarefa', e);
+      }
+      if (active) timer = setTimeout(poll, 3000);
+    };
+    poll();
+    return () => { active = false; clearTimeout(timer); };
+  }, [taskId]);
 
-  const startScrape = async () => {
+  const startTask = async (type: 'scrape' | 'fullflow' | 'instagram' | 'enrich', payload: object) => {
     try {
       setError(null);
-      setLeads([]);
-      setStatus('running');
-      setProgress(0);
-      setTotalSteps(0);
-      setStatusMessage('Iniciando...');
-      setCurrentPage(1);
-      await axios.post(`${API_BASE}/scrape`, { nicho, cidade, estado, bairros, volume, delay, modo_rapido: !modoDetalhado });
-    } catch (e: any) {
-      setError(e.response?.data?.error || "Erro ao conectar com o servidor.");
+      const res = await axios.post(`${API_BASE}/${type}`, payload);
+      if (!PARTIAL_TASKS.includes(type)) {
+        setLeads([]);
+        setCurrentPage(1);
+      }
+      watchTask(res.data.task_id);
+    } catch (e) {
+      setError(errorMessage(e, 'Erro ao conectar com o servidor.'));
       setStatus('error');
     }
   };
 
-  const startFullFlow = async () => {
-    try {
-      setError(null);
-      setLeads([]);
-      setStatus('running');
-      setProgress(0);
-      setStatusMessage('[1/3] Iniciando varredura...');
-      setCurrentPage(1);
-      await axios.post(`${API_BASE}/fullflow`, { nicho, cidade, estado, bairros, volume, delay, modo_rapido: !modoDetalhado });
-    } catch (e: any) {
-      setError(e.response?.data?.error || "Erro ao conectar com o servidor.");
-      setStatus('error');
-    }
-  };
+  const searchPayload = () => ({
+    nicho, cidade, estado, bairros, bairros_auto: bairrosAuto, volume, delay, modo_rapido: !modoDetalhado,
+  });
+  const startScrape = () => startTask('scrape', searchPayload());
+  const startFullFlow = () => startTask('fullflow', searchPayload());
 
-  const enrichLeads = async () => {
-    const leadsToEnrich = leads.filter(l => !l.tipo_tel || !l.dores || (l.dores && l.dores.length === 0) || !l.decisor);
-
-    if (leadsToEnrich.length === 0) {
-      setError("Todos os leads atuais já possuem dados de enriquecimento.");
+  const enrichLeads = () => {
+    const pending = leads.filter(l => !l.dores?.length);
+    if (pending.length === 0) {
+      setError('Todos os leads atuais já possuem dados de enriquecimento.');
       return;
     }
-
-    try {
-      setStatus('enriching');
-      setIsEnriching(true);
-      setError(null);
-      await axios.post(`${API_BASE}/enrich`, { leads: leadsToEnrich });
-      setStatusMessage("Enriquecimento iniciado na fila...");
-      setStatus('running');
-
-    } catch (e: any) {
-      setError(e.response?.data?.error || "Erro ao disparar enriquecimento.");
-      setStatus('error');
-    } finally {
-      setIsEnriching(false);
-    }
+    startTask('enrich', { leads: toPayload(pending) });
   };
 
-  const discoverInstagram = async () => {
-    const leadsToSearch = leads.filter(l =>
-      (!l.instagram || l.instagram === 'Não identificado') &&
-      l.website && l.website !== 'Não identificado'
-    );
-
-    if (leadsToSearch.length === 0) {
-      setError("Nenhum lead elegível para busca de Instagram (todos já possuem ou não têm website).");
+  const findContacts = () => {
+    const pending = leads.filter(l =>
+      !known(l.instagram) || (known(l.website) && (!known(l.email) || !l.cnpj)) || l.tipo_tel !== 'Celular');
+    if (pending.length === 0) {
+      setError('Todos os leads atuais já têm os contatos completos.');
       return;
     }
+    startTask('instagram', { leads: toPayload(pending) });
+  };
 
+  const cancelTask = useCallback(async (id: number) => {
     try {
-      setStatus('running');
-      setError(null);
-      await axios.post(`${API_BASE}/instagram`, { leads: leadsToSearch });
-      setStatusMessage(`Buscando Instagram em ${leadsToSearch.length} leads...`);
-    } catch (e: any) {
-      setError(e.response?.data?.error || "Erro ao disparar busca de Instagram.");
-      setStatus('error');
+      await axios.post(`${API_BASE}/tasks/${id}/cancel`);
+    } catch (e) {
+      setError(errorMessage(e, 'Erro ao cancelar a tarefa.'));
+    }
+  }, []);
+
+  const openTask = async (id: number) => {
+    try {
+      const res = await axios.get(`${API_BASE}/tasks/${id}`);
+      setLeads(res.data.results);
+      setStatusMessage(res.data.status_message || '');
+      setStatus('done');
+      setCurrentPage(1);
+      setActiveView('dashboard');
+    } catch (e) {
+      setError(errorMessage(e, 'Erro ao abrir a tarefa.'));
     }
   };
+
+  const historyParams = () => onlyReturns ? { retornos: 1 } : { nicho, cidade, estado };
 
   const fetchHistory = async () => {
     try {
       setStatus('running');
       setError(null);
-      const res = await axios.get(`${API_BASE}/leads`, {
-        params: { nicho, cidade, estado }
-      });
+      setStatusMessage('Buscando no banco...');
+      const res = await axios.get(`${API_BASE}/leads`, { params: historyParams() });
       setLeads(res.data);
+      setStatusMessage('');
       setCurrentPage(1);
       setStatus('done');
-    } catch (e: any) {
-      setError(e.response?.data?.error || "Erro ao buscar histórico no banco.");
+    } catch (e) {
+      setError(errorMessage(e, 'Erro ao buscar histórico no banco.'));
       setStatus('error');
     }
   };
+
+  const changeLead = (lead: Lead, changes: Partial<Lead>) =>
+    setLeads(prev => prev.map(l =>
+      l.empresa === lead.empresa && l.telefone === lead.telefone ? { ...l, ...changes } : l));
 
   const updateLeadStatus = async (lead: Lead, newStatus: string) => {
     try {
@@ -206,21 +189,10 @@ export default function App() {
         telefone: lead.telefone,
         status: newStatus
       });
-      setLeads(prev => prev.map(l => {
-        const match = l.empresa === lead.empresa && l.telefone === lead.telefone;
-        return match ? { ...l, status: newStatus as any } : l;
-      }));
-    } catch (e: any) {
-      setError("Erro ao atualizar status no banco.");
+      changeLead(lead, { status: newStatus });
+    } catch (e) {
+      setError(errorMessage(e, 'Erro ao atualizar status no banco.'));
     }
-  };
-
-  const getWaLink = (lead: Lead) => {
-    const tel = lead.telefone || '';
-    const cleanNum = tel.replace(/\D/g, '');
-    const formattedNum = cleanNum.length <= 11 ? `55${cleanNum}` : cleanNum;
-    const msg = waMessage.replace('[Empresa]', lead.empresa || 'Empresa');
-    return `https://wa.me/${formattedNum}?text=${encodeURIComponent(msg)}`;
   };
 
   const researchLead = (lead: Lead) => {
@@ -239,6 +211,8 @@ export default function App() {
     return e_nome.includes(term) || e_cidade.includes(term) || e_nicho.includes(term);
   });
 
+  if (sortByScore) filteredLeads.sort((a, b) => (b._pontuacao ?? 0) - (a._pontuacao ?? 0));
+
   const totalPages = Math.ceil(filteredLeads.length / ITEMS_PER_PAGE) || 1;
   const paginatedLeads = filteredLeads.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
 
@@ -246,7 +220,7 @@ export default function App() {
     // Se estiver no dashboard só com extrações temporárias, usa o leads do state
     if (activeView === 'dashboard') {
       if (leads.length === 0) return;
-      downloadCSV(leads);
+      downloadCSV(leads, nicho);
       return;
     }
 
@@ -254,45 +228,18 @@ export default function App() {
     try {
       setIsExporting(true);
       const res = await axios.get(`${API_BASE}/export`, {
-        params: { nicho, cidade, estado }
+        params: historyParams()
       });
       if (res.data && res.data.length > 0) {
-        downloadCSV(res.data);
+        downloadCSV(res.data, onlyReturns ? 'retornos' : nicho);
       } else {
         setError("Nenhum dado encontrado para exportação no banco de dados.");
       }
-    } catch (e: any) {
-      setError("Erro ao tentar buscar base completa para exportação.");
+    } catch (e) {
+      setError(errorMessage(e, 'Erro ao tentar buscar base completa para exportação.'));
     } finally {
       setIsExporting(false);
     }
-  };
-
-  const downloadCSV = (dataToExport: Lead[]) => {
-    const headers = ["Empresa", "Telefone", "Tipo", "Cidade", "Estado", "Nicho", "Website", "Instagram", "Decisor", "Email", "Dores", "Reclamacao", "Status"];
-    const csvContent = [
-      headers.join(","),
-      ...dataToExport.map(lead => [
-        `"${(lead.empresa || '').replace(/"/g, '""')}"`,
-        `"${lead.telefone || ''}"`,
-        `"${lead.tipo_tel || ''}"`,
-        `"${lead.cidade || ''}"`,
-        `"${lead.estado || ''}"`,
-        `"${lead.nicho || ''}"`,
-        `"${lead.website || ''}"`,
-        `"${lead.instagram || ''}"`,
-        `"${lead.decisor || ''}"`,
-        `"${lead.email || ''}"`,
-        `"${(lead.dores || []).join('; ')}"`,
-        `"${(lead.reclamacao || '').replace(/"/g, '""')}"`,
-        `"${lead.status || 'Novo'}"`
-      ].join(","))
-    ].join("\n");
-    const blob = new Blob([`\uFEFF${csvContent}`], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.setAttribute("download", `leads_${nicho.replace(/\s+/g, '_') || 'export'}.csv`);
-    link.click();
   };
 
   return (
@@ -314,9 +261,13 @@ export default function App() {
             <Database className="w-5 h-5" />
             <span>Consultar Leads</span>
           </div>
-          <div className="sidebar-link">
-            <User className="w-5 h-5" />
-            <span>Clientes</span>
+          <div className={`sidebar-link ${activeView === 'tasks' ? 'active' : ''}`} onClick={() => setActiveView('tasks')}>
+            <ListChecks className="w-5 h-5" />
+            <span>Tarefas</span>
+          </div>
+          <div className={`sidebar-link ${activeView === 'messages' ? 'active' : ''}`} onClick={() => setActiveView('messages')}>
+            <MessageSquare className="w-5 h-5" />
+            <span>Mensagens</span>
           </div>
         </nav>
 
@@ -326,7 +277,7 @@ export default function App() {
             <div className="flex items-center gap-2.5">
               <div className={`w-2.5 h-2.5 rounded-full ${status === 'running' ? 'bg-info animate-pulse' : 'bg-success'}`} />
               <span className="text-xs font-bold text-slate-800 tracking-wide">
-                {status === 'running' ? (statusMessage || 'Varrendo...') : 'Online'}
+                {status === 'running' ? (statusMessage || 'Varrendo...') : (status === 'done' && statusMessage) || 'Online'}
               </span>
             </div>
           </div>
@@ -366,6 +317,11 @@ export default function App() {
                 {status === 'running' ? "Extraindo..." : "Nova Varredura"}
               </button>
             )}
+            {taskId !== null && (
+              <button onClick={() => cancelTask(taskId)} className="btn-secondary px-4 py-2 text-xs flex items-center gap-2">
+                <XCircle className="w-4 h-4" /> Cancelar
+              </button>
+            )}
             <div className="w-px h-6 bg-slate-200 mx-2" />
             <div className="w-8 h-8 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center overflow-hidden">
               <User className="w-4 h-4 text-slate-400" />
@@ -374,6 +330,11 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-8 overflow-y-auto custom-scrollbar">
+          {activeView === 'tasks' && <TasksView onOpen={openTask} onCancel={cancelTask} onError={setError} />}
+          {activeView === 'messages' && (
+            <MessagesView templates={templates} nicho={nicho} onChange={t => { setTemplates(t); saveTemplates(t); }} />
+          )}
+          {(activeView === 'dashboard' || activeView === 'history') && <>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-10">
             <div className="stat-card group">
               <div className="flex items-center justify-between mb-4">
@@ -442,6 +403,7 @@ export default function App() {
                   <input
                     placeholder="Bairros (Opcionais, separados por vírgula)"
                     value={bairros}
+                    disabled={bairrosAuto}
                     onChange={e => setBairros(e.target.value)}
                     className="w-full bg-slate-50/50 hover:bg-slate-50 border border-slate-100 h-14 pl-11 pr-4 rounded-xl text-sm focus:border-accent/40 outline-none transition-all font-semibold text-slate-800"
                   />
@@ -476,28 +438,37 @@ export default function App() {
                 />
                 <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Detalhado</span>
               </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none" title="Percorre os bairros da cidade (lista do IBGE), do mais populoso ao menos, até chegar ao volume pedido por cidade. Use para passar do limite de cerca de 50 resultados por busca do Maps.">
+                <input
+                  type="checkbox"
+                  checked={bairrosAuto}
+                  onChange={e => { setBairrosAuto(e.target.checked); if (e.target.checked) setBairros(''); }}
+                  className="w-4 h-4 rounded border-slate-300 text-accent focus:ring-accent/30"
+                />
+                <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Dividir por bairros</span>
+              </label>
               <button
                 onClick={startFullFlow}
-                disabled={status === 'running' || status === 'enriching'}
+                disabled={status === 'running'}
                 className="!h-14 px-6 rounded-xl font-bold text-sm flex items-center gap-2 transition-all duration-300 bg-gradient-to-r from-violet-500/10 to-accent/10 text-violet-600 border border-violet-200 hover:from-violet-500 hover:to-accent hover:text-white hover:border-violet-500 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm"
               >
                 <Zap className="w-5 h-5" />
                 <span className="tracking-tight">Fluxo Completo</span>
               </button>
               <button
-                onClick={discoverInstagram}
+                onClick={findContacts}
                 disabled={leads.length === 0 || status === 'running'}
                 className="!h-14 px-6 rounded-xl font-bold text-sm flex items-center gap-2 transition-all duration-300 bg-pink-500/10 text-pink-600 border border-pink-200 hover:bg-pink-500 hover:text-white hover:border-pink-500 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm"
               >
                 <Target className="w-5 h-5" />
-                <span className="tracking-tight">Buscar IG</span>
+                <span className="tracking-tight">Buscar Contatos</span>
               </button>
               <button
                 onClick={enrichLeads}
-                disabled={leads.length === 0 || status === 'enriching'}
+                disabled={leads.length === 0 || status === 'running'}
                 className="btn-primary !h-14 px-8"
               >
-                {status === 'enriching' ? <Loader2 className="w-5 h-5 animate-spin" /> : <Zap className="w-5 h-5 fill-current" />}
+                <Zap className="w-5 h-5 fill-current" />
                 <span className="ml-1 tracking-tight">IA ENRIQUECER</span>
               </button>
             </div>
@@ -533,6 +504,10 @@ export default function App() {
                   />
                 </div>
               </div>
+              <label className="flex items-center gap-2 cursor-pointer select-none px-2" title="Todos os leads com retorno marcado para hoje ou atrasado, de qualquer nicho e cidade">
+                <input type="checkbox" checked={onlyReturns} onChange={e => setOnlyReturns(e.target.checked)} className="w-4 h-4 rounded border-slate-300" />
+                <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">Só retornos até hoje</span>
+              </label>
               <button
                 onClick={fetchHistory}
                 disabled={status === 'running'}
@@ -544,12 +519,18 @@ export default function App() {
             </div>
           )}
 
+          <label className="flex items-center justify-end gap-2 mb-3 cursor-pointer select-none">
+            <input type="checkbox" checked={sortByScore} onChange={e => setSortByScore(e.target.checked)} className="w-4 h-4 rounded border-slate-300" />
+            <span className="text-xs font-semibold text-slate-500">Melhores leads primeiro</span>
+          </label>
+
           <div className="card-base !p-0 overflow-hidden">
             <div className="overflow-x-auto">
               <table className="data-table">
                 <thead>
                   <tr>
                     <th className="w-10"></th>
+                    <th>Pontos</th>
                     <th>Empresa</th>
                     <th>Status</th>
                     <th>WhatsApp / Contato</th>
@@ -558,7 +539,7 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  <AnimatePresence mode='popLayout'>
+                  <AnimatePresence>
                     {paginatedLeads.map((lead, i) => {
                       const l_nome = (lead.empresa || '').toLowerCase().trim();
                       const l_tel = (lead.telefone || '').replace(/\D/g, '');
@@ -580,11 +561,21 @@ export default function App() {
                                 {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                               </button>
                             </td>
+                            <td title={lead._motivos?.join(' · ') || 'Ainda sem informações que pontuem'}>
+                              <span className={`inline-block min-w-[2.5rem] text-center px-2 py-1 rounded-lg text-xs font-black ${(lead._pontuacao ?? 0) >= 60 ? 'bg-emerald-100 text-emerald-800' : (lead._pontuacao ?? 0) >= 35 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>
+                                {lead._pontuacao ?? '-'}
+                              </span>
+                            </td>
                             <td className="max-w-xs">
                               <div className="font-bold text-slate-900 mb-1 truncate text-base">{lead.empresa}</div>
                               <div className="text-[11px] text-slate-600 flex items-center gap-1.5 font-semibold">
                                 <MapPin className="w-3.5 h-3.5 text-accent/60" /> {lead.cidade} {lead.estado && <><span className="text-slate-300 mx-1">-</span> {lead.estado}</>} <span className="text-slate-300 mx-1">|</span> {lead.nicho}
                               </div>
+                              {lead.proximo_contato && (
+                                <div className={`text-[11px] mt-1 flex items-center gap-1.5 font-semibold ${isLocalDayDue(lead.proximo_contato) ? 'text-red-600' : 'text-slate-500'}`}>
+                                  <CalendarClock className="w-3.5 h-3.5" /> Falar de novo em {formatDay(lead.proximo_contato)}
+                                </div>
+                              )}
                             </td>
                             <td>
                               <select
@@ -606,7 +597,7 @@ export default function App() {
                             <td>
                               <div className="flex items-center gap-2">
                                 <Zap className="w-4 h-4 text-emerald-500 fill-current opacity-70" />
-                                <div className="font-mono text-xs text-slate-900 font-bold">{lead.telefone}</div>
+                                <div className="font-mono text-xs text-slate-900 font-bold">{formatPhone(lead.telefone)}</div>
                               </div>
                               {lead.tipo_tel && <div className="text-[10px] text-slate-400 mt-1 uppercase tracking-widest font-black ml-6">{lead.tipo_tel}</div>}
                             </td>
@@ -623,29 +614,30 @@ export default function App() {
                                     </a>
                                   );
                                 })()}
-                                {lead.reclamacao && !isPositiveFeedback(lead.reclamacao) ? (
+                                {hasComplaint(lead) && (
                                   <div className="p-1.5 px-3 bg-red-50 text-red-600 border border-red-100 rounded-lg text-[9px] font-bold flex items-center gap-1.5 shadow-sm">
                                     <AlertCircle className="w-3.5 h-3.5" /> Reclamação Identificada
                                   </div>
-                                ) : lead.reclamacao && isPositiveFeedback(lead.reclamacao) ? (
-                                  <div className="p-1.5 px-3 bg-emerald-50 text-emerald-600 border border-emerald-100 rounded-lg text-[9px] font-bold flex items-center gap-1.5 shadow-sm">
-                                    <CheckCircle className="w-3.5 h-3.5" /> Sem Reclamações
+                                )}
+                                {lead.website === 'Sem site' && (
+                                  <div className="p-1.5 px-3 bg-amber-50 text-amber-700 border border-amber-100 rounded-lg text-[9px] font-bold flex items-center gap-1.5 shadow-sm">
+                                    <Globe className="w-3.5 h-3.5" /> Sem site
                                   </div>
-                                ) : null}
-                                {!lead.reclamacao && !lead.instagram && <span className="text-slate-400 text-[10px] italic">Aguardando IA...</span>}
+                                )}
+                                {!lead.dores?.length && !known(lead.instagram) && <span className="text-slate-400 text-[10px] italic">Aguardando IA...</span>}
                               </div>
                             </td>
                             <td>
                               <div className="flex gap-2">
-                                <a
-                                  href={getWaLink(lead)}
+                                {phoneDigits(lead.telefone) && <a
+                                  href={whatsappLink(lead, templates)}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="p-2 bg-emerald-50 text-emerald-600 border border-emerald-100 rounded-lg hover:bg-emerald-600 hover:text-white transition-all duration-300 shadow-sm"
                                   title="Enviar WhatsApp"
                                 >
                                   <Zap className="w-4 h-4 fill-current" />
-                                </a>
+                                </a>}
                                 <button
                                   onClick={() => researchLead(lead)}
                                   className="p-2 bg-slate-50 text-slate-400 border border-slate-200 rounded-lg hover:text-accent hover:border-accent/40 transition-all duration-300 shadow-sm"
@@ -664,7 +656,7 @@ export default function App() {
                               exit={{ opacity: 0, height: 0 }}
                               className="bg-slate-50/50"
                             >
-                              <td colSpan={6} className="p-0 border-none">
+                              <td colSpan={7} className="p-0 border-none">
                                 <div className="px-14 py-6 grid grid-cols-1 md:grid-cols-3 gap-8 text-sm">
                                   {/* Coluna 1: Decisor e Contexto */}
                                   <div>
@@ -672,15 +664,20 @@ export default function App() {
                                       <User className="w-3.5 h-3.5" /> Decisor Principal
                                     </h4>
                                     <div className="bg-white p-3 rounded-xl border border-slate-100 shadow-sm">
-                                      <p className="font-bold text-slate-900">{lead.decisor || "Nome não identificado"}</p>
-                                      <p className="text-[11px] text-slate-500 mt-1 italic">Proprietário / Gerente</p>
+                                      <p className="font-bold text-slate-900">{known(lead.decisor) || "Nome não identificado"}</p>
+                                      {lead.cnpj && (
+                                        <p className="text-[11px] text-slate-500 mt-1">
+                                          {lead.razao_social}<br />CNPJ {formatCnpj(lead.cnpj)}
+                                          {lead.data_abertura && <><br />Aberta em {formatDay(lead.data_abertura)}</>}
+                                        </p>
+                                      )}
                                     </div>
                                     <div className="mt-4">
                                       <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">Google Meu Negócio</h4>
                                       <div className="flex flex-col gap-1">
                                         <p className="text-xs text-slate-600 font-semibold flex items-center gap-1">
                                           <span className="text-yellow-500 text-sm">★</span> {lead.nota_google && lead.nota_google !== "Não identificado" ? lead.nota_google : "-"}
-                                          <span className="text-slate-400 font-normal">({lead.avaliacoes_google && lead.avaliacoes_google !== "Não identificado" ? lead.avaliacoes_google : "0"} reviews)</span>
+                                          {known(lead.avaliacoes_google) && <span className="text-slate-400 font-normal">({lead.avaliacoes_google} avaliações)</span>}
                                         </p>
                                         <p className="text-[11px] text-slate-500 truncate">{lead.categoria_google && lead.categoria_google !== "Não identificado" ? lead.categoria_google : "Categoria genérica"}</p>
                                       </div>
@@ -688,7 +685,14 @@ export default function App() {
                                     <div className="mt-4 flex flex-col gap-3">
                                       <div>
                                         <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Website</h4>
-                                        <a href={lead.website} target="_blank" rel="noreferrer" className="text-accent font-semibold hover:underline truncate block max-w-xs">{lead.website || 'N/A'}</a>
+                                        {lead.website?.startsWith('http')
+                                          ? <a href={lead.website} target="_blank" rel="noreferrer" className="text-accent font-semibold hover:underline truncate block max-w-xs">{lead.website}</a>
+                                          : <p className="text-xs text-slate-400 italic">{lead.website || 'Não identificado'}</p>}
+                                      </div>
+                                      <div>
+                                        <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Endereço</h4>
+                                        <p className="text-xs text-slate-600">{known(lead.endereco) || 'Não identificado'}</p>
+                                        {lead.maps_url?.startsWith('https://') && <a href={lead.maps_url} target="_blank" rel="noreferrer" className="text-xs text-accent font-semibold hover:underline">Abrir no Google Maps</a>}
                                       </div>
                                       <div>
                                         <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">E-mail Comercial</h4>
@@ -723,28 +727,21 @@ export default function App() {
                                     <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-3 flex items-center gap-2">
                                       <AlertCircle className="w-3.5 h-3.5" /> Sentimento dos Clientes
                                     </h4>
-                                    <div className={`p-4 rounded-xl border ${lead.reclamacao && !isPositiveFeedback(lead.reclamacao) ? 'bg-red-50/50 border-red-100 text-red-900' : 'bg-success/5 border-success/10 text-emerald-900'}`}>
-                                      <p className="font-bold mb-1">Status de Feedback (Resumo IA):</p>
-                                      <p className="text-xs leading-relaxed">{lead.reclamacao || "IA analisando comentários..."}</p>
+                                    <div className={`p-4 rounded-xl border ${hasComplaint(lead) ? 'bg-red-50/50 border-red-100 text-red-900' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
+                                      <p className="text-xs leading-relaxed">
+                                        {hasComplaint(lead) ? lead.reclamacao
+                                          : lead.reviews?.length ? 'Nenhuma reclamação clara nas avaliações lidas.'
+                                            : 'Avaliações não lidas.'}
+                                      </p>
                                     </div>
-                                    {/* Exibir apenas se houver uma review real longa o suficiente, não o própio nome da empresa */}
-                                    {(() => {
-                                      if (!lead.reviews || lead.reviews.length === 0) return null;
-
-                                      // Procura a primeira string no array que parece ser um comentário real (mais de 15 caracteres)
-                                      // Ignorando strings curtas que podem ser apenas o título da listagem (ex: "Clínica X")
-                                      const realReview = lead.reviews.find(r => r.length > 20 && !r.includes("55") && !r.includes("Não identificado"));
-
-                                      if (!realReview) return null;
-
-                                      return (
-                                        <div className="mt-3">
-                                          <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Amostra de Comentário Prático:</p>
-                                          <p className="text-[11px] text-slate-500 italic line-clamp-3">"{realReview}"</p>
-                                        </div>
-                                      );
-                                    })()}
+                                    {lead.reviews && lead.reviews.length > 0 && (
+                                      <div className="mt-3">
+                                        <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Amostra de avaliação:</p>
+                                        <p className="text-[11px] text-slate-500 italic line-clamp-3">"{lead.reviews[0]}"</p>
+                                      </div>
+                                    )}
                                   </div>
+                                  <ContactPanel lead={lead} onSaved={changes => changeLead(lead, changes)} onError={setError} />
                                 </div>
                               </td>
                             </motion.tr>
@@ -825,6 +822,8 @@ export default function App() {
               )}
             </div>
           )}
+
+          </>}
 
           {error && (
             <div className="fixed bottom-8 right-8 bg-danger border border-white/20 p-4 rounded-xl shadow-2xl z-50 flex gap-3 items-center animate-in fade-in slide-in-from-bottom-5">
