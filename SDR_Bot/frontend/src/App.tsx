@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, MapPin, Download, AlertCircle, Loader2, Target, Zap, Activity, User, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Users, Tag, Globe, CheckCircle, Database, ListChecks, MessageSquare, CalendarClock, XCircle } from 'lucide-react';
+import { Search, MapPin, Download, AlertCircle, Loader2, Target, Zap, Activity, User, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Users, Tag, Globe, CheckCircle, Database, ListChecks, MessageSquare, CalendarClock, XCircle, LogOut } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import axios from 'axios';
 import { API_BASE, downloadCSV, errorMessage, formatCnpj, formatDay, formatPhone, hasComplaint, isSameLead, known, loadTemplates, phoneDigits, saveTemplates, whatsappLink } from './lead';
@@ -30,7 +30,7 @@ const isLocalDayDue = (day?: string | null): boolean => {
   return day.slice(0, 10) <= today;
 };
 
-export default function App() {
+export default function App({ usuario = null, onLogout }: { usuario?: string | null; onLogout?: () => void }) {
   const [nicho, setNicho] = useState('Clinica Odontologica');
   const [cidade, setCidade] = useState('Fortaleza');
   const [bairros, setBairros] = useState('');
@@ -284,6 +284,25 @@ export default function App() {
               </span>
             </div>
           </div>
+          {onLogout && (
+            <div className="mt-3 flex items-center gap-3 px-1">
+              <div className="w-9 h-9 rounded-full bg-accent-light text-accent flex items-center justify-center font-black text-sm uppercase shrink-0">
+                {(usuario || '?').slice(0, 1)}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-bold text-slate-800 truncate">{usuario}</p>
+                <p className="text-[11px] text-slate-400">Conectado</p>
+              </div>
+              <button
+                onClick={onLogout}
+                title="Sair"
+                aria-label="Sair"
+                className="p-2 rounded-lg text-slate-400 hover:text-danger hover:bg-red-50 transition-colors"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -323,6 +342,11 @@ export default function App() {
             {taskId !== null && (
               <button onClick={() => cancelTask(taskId)} className="btn-secondary px-4 py-2 text-xs flex items-center gap-2">
                 <XCircle className="w-4 h-4" /> Cancelar
+              </button>
+            )}
+            {onLogout && (
+              <button onClick={onLogout} title="Sair" aria-label="Sair" className="md:hidden p-2 rounded-lg text-slate-500 hover:text-danger hover:bg-red-50 transition-colors">
+                <LogOut className="w-4 h-4" />
               </button>
             )}
             <div className="w-px h-6 bg-slate-200 mx-2" />

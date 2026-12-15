@@ -24,6 +24,8 @@ import main  # noqa: E402
 import server  # noqa: E402
 import supabase_client as supa  # noqa: E402
 import workers  # noqa: E402
+
+server.app.config["LOGIN_OBRIGATORIO"] = False  # aqui se testa o caminho dos leads, não o login
 from utils import format_phone, is_mobile_brazil, normalize_lead, phone_variants  # noqa: E402
 
 PAYLOAD = {"nicho": "Dentista", "cidade": "Fortaleza", "estado": "CE"}

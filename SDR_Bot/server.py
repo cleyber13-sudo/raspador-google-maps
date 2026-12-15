@@ -10,6 +10,7 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 import database as db
+from auth import init_auth
 import supabase_client as supa
 from scoring import score_lead
 from utils import normalize_lead
@@ -19,6 +20,7 @@ print = functools.partial(print, flush=True)
 
 app = Flask(__name__)
 CORS(app)
+init_auth(app)
 
 _NEEDS_SQL = "Falta criar as colunas novas no banco: rode no Supabase os arquivos da pasta sql."
 

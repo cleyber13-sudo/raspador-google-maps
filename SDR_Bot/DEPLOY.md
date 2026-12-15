@@ -38,11 +38,21 @@ Veja `.env.example`. Na VPS, `SUPABASE_URL` pode ser o endereço interno do
 Supabase (ex.: `http://127.0.0.1:8000`), sem passar pela internet.
 Depois de alterar: `pm2 restart raspador --update-env`.
 
-## 4. nginx, HTTPS e senha
+## 4. Login
+
+Preencha no `.env` `RASPADOR_USUARIO`, `RASPADOR_SENHA_HASH`, `SECRET_KEY` e
+`SESSION_COOKIE_SECURE=1` (veja `.env.example`). Com isso, o app abre numa tela
+de login e todas as rotas `/api` exigem sessão. Cinco senhas erradas bloqueiam o
+IP por 15 minutos. **Não publique o site sem preencher esses campos**: sem eles a
+API fica aberta.
+
+Trocar a senha: gere um novo hash, troque no `.env` e rode
+`pm2 restart raspador --update-env`.
+
+## 5. nginx e HTTPS
 
 Crie o site do subdomínio (no aaPanel: Website > Add site), emita o SSL e cole
-no bloco HTTPS os trechos de `deploy/nginx.conf.exemplo`. A API não tem login
-próprio: **não publique o site sem o `auth_basic`**.
+no bloco HTTPS os trechos de `deploy/nginx.conf.exemplo`.
 
 ## Comandos úteis
 
